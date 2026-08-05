@@ -2,7 +2,7 @@
 name: multica-working-on-issues
 description: "Use when acting on a Multica issue beyond what the brief covers: PR linking vs close intent, reading a linked PR's real state, metadata keys, status-change side effects, sub-issue todo vs backlog."
 user-invocable: false
-allowed-tools: Bash(multica *), Bash(git *), Bash(gh *)
+allowed-tools: Bash(multica *), Bash(git *), Bash(gh *), Bash(a1 *)
 ---
 
 # Working on Multica issues
@@ -85,6 +85,29 @@ Closes MUL-2759                     # links and records close intent
 In the final issue comment, include the PR URL when a PR exists. If the task did
 not produce a PR because no code changed or the user asked not to create one, say
 that explicitly.
+
+### Aone repositories: use `a1` exclusively
+
+For an Aone repository, use the unified `a1` CLI for merge-request operations.
+Do not use `aone-code`, MCP Aone Code tools, or another legacy Aone client as a
+fallback or as an authentication probe. A failure from one of those tools is
+not evidence that Aone MR creation is blocked.
+
+Create the MR with `a1 repo mr create`, passing the source branch, target branch,
+title, and associated work-item ids when the issue provides them:
+
+```bash
+a1 repo mr create \
+  --source <source-branch> \
+  --target <target-branch> \
+  --title "<title>" \
+  --work-items <work-item-ids>
+```
+
+Use the other `a1 repo mr` subcommands to inspect or update the MR. Report an
+Aone authentication or access blocker only after the required `a1` command
+itself fails, and quote that command's actionable error. Never translate an
+`aone-code` login/token failure into a blocker for the `a1` path.
 
 ## Reading a linked PR's real state
 

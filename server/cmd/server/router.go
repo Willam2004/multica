@@ -27,6 +27,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
 	composiointeg "github.com/multica-ai/multica/server/internal/integrations/composio"
+	"github.com/multica-ai/multica/server/internal/integrations/dingtalk"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
 	"github.com/multica-ai/multica/server/internal/integrations/slack"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
@@ -254,6 +255,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		}
 		if notifier, ok := opts.DaemonWakeup.(handler.DaemonPendingWorkNotifier); ok {
 			h.DaemonPendingWork = notifier
+		}
+		if notifier, ok := opts.DaemonWakeup.(handler.CodeMRSyncNotifier); ok {
+			h.CodeMRSync = notifier
 		}
 	}
 	if rdb != nil {
@@ -585,6 +589,34 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		slog.Info("slack integration disabled (MULTICA_SLACK_SECRET_KEY not set)")
 	}
 
+	// DingTalk application-bot integration. Each installation owns one Stream
+	// connection and is bound to exactly one Multica agent. Credentials and the
+	// rotating session webhook are encrypted at rest with the deployment key.
+	if dingtalkKey, err := dingtalkEncryptionKey(); err == nil && len(dingtalkKey) != 0 {
+		box, err := secretbox.New(dingtalkKey)
+		if err != nil {
+			slog.Error("dingtalk: secretbox init failed; integration disabled", "error", err)
+		} else {
+			installSvc, installErr := dingtalk.NewInstallService(queries, pool, box)
+			if installErr != nil {
+				slog.Error("dingtalk: install service init failed; integration disabled", "error", installErr)
+			} else {
+				bindingSvc := dingtalk.NewBindingTokenService(queries, pool)
+				h.DingTalkInstall = installSvc
+				h.DingTalkBindingTokens = bindingSvc
+				dingtalk.RegisterDingTalk(channelRegistry, dingtalk.ChannelDeps{Decrypt: box.Open, Logger: slog.Default()})
+				replier := dingtalk.NewReplier(bindingSvc, appURLFromEnv(), slog.Default())
+				channelRouter.Register(dingtalk.TypeDingTalk, dingtalk.NewResolverSet(queries, pool, box.Seal, replier))
+				dingtalk.NewOutbound(queries, box.Open, slog.Default()).Register(bus)
+				slog.Info("dingtalk Stream integration enabled")
+			}
+		}
+	} else if err != nil {
+		slog.Error("dingtalk integration disabled (invalid encryption key)", "error", err)
+	} else {
+		slog.Info("dingtalk integration disabled (MULTICA_DINGTALK_SECRET_KEY and JWT_SECRET not set)")
+	}
+
 	// Composio integration (MUL-3720). Gated by COMPOSIO_API_KEY plus the
 	// composio_mcp_apps feature flag. The env var is the project-scoped key the
 	// standalone SDK authenticates Composio with (sent as x-api-key; the project
@@ -863,6 +895,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Post("/runtimes/{runtimeId}/models/{requestId}/result", h.ReportModelListResult)
 		r.Post("/runtimes/{runtimeId}/local-skills/{requestId}/result", h.ReportLocalSkillListResult)
 		r.Post("/runtimes/{runtimeId}/local-skills/import/{requestId}/result", h.ReportLocalSkillImportResult)
+		r.Post("/runtimes/{runtimeId}/external-pull-requests/{externalPullRequestId}/result", h.ReportCodeMRSnapshot)
 
 		r.Get("/tasks/{taskId}/status", h.GetTaskStatus)
 		r.Post("/tasks/{taskId}/start", h.StartTask)
@@ -1031,6 +1064,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Delete("/slack/installations/{installationId}", h.RevokeSlackInstallation)
 					r.Post("/slack/install/byo", h.RegisterSlackBYO)
 				})
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+					r.Get("/dingtalk/installations", h.ListDingTalkInstallations)
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+					r.Post("/dingtalk/install", h.RegisterDingTalk)
+					r.Delete("/dingtalk/installations/{installationId}", h.RevokeDingTalkInstallation)
+				})
 			})
 		})
 
@@ -1047,6 +1089,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		// logged-in user (from the session) is bound to the Slack id the token
 		// carries.
 		r.Post("/api/slack/binding/redeem", h.RedeemSlackBindingToken)
+		r.Post("/api/dingtalk/binding/redeem", h.RedeemDingTalkBindingToken)
 
 		// Composio integration (MUL-3720). User-scoped (no workspace context):
 		// a connection belongs to a user. These four require a logged-in
@@ -1694,6 +1737,21 @@ func composioStateSecret() []byte {
 		return sum[:]
 	}
 	return nil
+}
+
+// dingtalkEncryptionKey resolves the AES-256 key used for per-installation
+// secrets. An explicit deployment key wins. Self-hosted installations may
+// omit it and get a stable, DingTalk-specific key derived from JWT_SECRET, so
+// the two cryptographic domains never share an identical key.
+func dingtalkEncryptionKey() ([]byte, error) {
+	if strings.TrimSpace(os.Getenv("MULTICA_DINGTALK_SECRET_KEY")) != "" {
+		return secretbox.LoadKey("MULTICA_DINGTALK_SECRET_KEY")
+	}
+	if v := strings.TrimSpace(os.Getenv("JWT_SECRET")); v != "" {
+		sum := sha256.Sum256([]byte("dingtalk-secrets:" + v))
+		return sum[:], nil
+	}
+	return nil, nil
 }
 
 // composioCallbackBaseURL resolves the public API base used to build the

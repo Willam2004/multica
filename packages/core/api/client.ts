@@ -158,6 +158,7 @@ import type {
   ListSlackInstallationsResponse,
   RegisterSlackBYORequest,
   RedeemSlackBindingTokenResponse,
+  RedeemDingTalkBindingTokenResponse,
   Squad,
   SquadMember,
   SquadMemberStatusListResponse,
@@ -3323,6 +3324,13 @@ export class ApiClient {
 
   async redeemSlackBindingToken(token: string): Promise<RedeemSlackBindingTokenResponse> {
     return this.fetch(`/api/slack/binding/redeem`, {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async redeemDingTalkBindingToken(token: string): Promise<RedeemDingTalkBindingTokenResponse> {
+    return this.fetch(`/api/dingtalk/binding/redeem`, {
       method: "POST",
       body: JSON.stringify({ token }),
     });
