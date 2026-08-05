@@ -320,6 +320,7 @@
     "unpin_tooltip": "从侧边栏取消固定",
     "thread_nav_label": "快速跳转到讨论",
     "thread_nav_resolved_label": "{{title}}（已解决）",
+    "jump_to_latest": "查看最新动态",
     "sidebar_tooltip": "切换侧边栏",
     "find": {
       "placeholder": "在 issue 中查找...",

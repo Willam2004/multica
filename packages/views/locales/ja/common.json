@@ -72,6 +72,21 @@
     "error_not_member": "サインインしている Multica アカウントはこのワークスペースのメンバーではありません。",
     "error_unknown": "問題が発生しました。もう一度試し、それでも解決しない場合はワークスペース管理者にお問い合わせください。"
   },
+  "dingtalk_bind": {
+    "page_title": "DingTalk アカウントを連携",
+    "redeeming": "アカウントを連携しています…",
+    "needs_auth_description": "Multica にサインインして DingTalk アカウントを連携してください。",
+    "sign_in": "サインイン",
+    "done_title": "連携しました。",
+    "done_description": "次のメッセージからルーティングエージェントに届きます。",
+    "error_title": "連携できませんでした",
+    "error_admin_hint": "DingTalk ボットに再度メッセージを送ってください。",
+    "error_missing_token": "リンクに token がありません。",
+    "error_expired": "リンクが無効か期限切れです。",
+    "error_already_bound": "この DingTalk アカウントは別のユーザーに連携済みです。",
+    "error_not_member": "このワークスペースのメンバーではありません。",
+    "error_unknown": "エラーが発生しました。"
+  },
   "expandable_description": {
     "expand": "詳細を表示",
     "collapse": "折りたたむ"

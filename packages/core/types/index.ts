@@ -187,6 +187,7 @@ export type {
   RegisterSlackBYORequest,
   RedeemSlackBindingTokenResponse,
 } from "./slack";
+export type { RedeemDingTalkBindingTokenResponse } from "./dingtalk";
 export type {
   Autopilot,
   AutopilotStatus,

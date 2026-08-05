@@ -71,6 +71,7 @@ import { CommentCard } from "./comment-card";
 import { CommentInput } from "./comment-input";
 import { ResolvedThreadBar } from "./resolved-thread-bar";
 import { ThreadMinimap, type ThreadMinimapThread } from "./thread-minimap";
+import { ScrollToLatestButton } from "./scroll-to-latest-button";
 import { collectThreadReplies, deriveThreadResolution } from "./thread-utils";
 import { IssueAgentHeaderChip } from "./issue-agent-header-chip";
 import { ExecutionLogSection } from "./execution-log-section";
@@ -2824,6 +2825,11 @@ export function IssueDetail({ issueId, onDelete, onDone, defaultSidebarOpen = tr
             className="absolute bottom-0 right-3 top-12"
           />
         )}
+        <ScrollToLatestButton
+          scrollContainerEl={scrollContainerEl}
+          label={t(($) => $.detail.jump_to_latest)}
+          className="absolute bottom-20 right-4 z-20"
+        />
       </div>
   );
 

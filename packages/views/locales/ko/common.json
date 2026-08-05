@@ -72,6 +72,21 @@
     "error_not_member": "로그인한 Multica 계정이 이 워크스페이스의 멤버가 아니에요.",
     "error_unknown": "문제가 발생했어요. 다시 시도해 보고, 계속되면 워크스페이스 관리자에게 문의하세요."
   },
+  "dingtalk_bind": {
+    "page_title": "DingTalk 계정 연결",
+    "redeeming": "계정을 연결하는 중…",
+    "needs_auth_description": "DingTalk 계정을 연결하려면 Multica에 로그인하세요.",
+    "sign_in": "로그인",
+    "done_title": "연결되었습니다.",
+    "done_description": "다음 메시지는 라우팅 에이전트로 전달됩니다.",
+    "error_title": "연결하지 못했습니다",
+    "error_admin_hint": "DingTalk 봇에 다시 메시지를 보내세요.",
+    "error_missing_token": "링크에 token이 없습니다.",
+    "error_expired": "링크가 유효하지 않거나 만료되었습니다.",
+    "error_already_bound": "이 DingTalk 계정은 다른 사용자에게 연결되어 있습니다.",
+    "error_not_member": "이 워크스페이스의 멤버가 아닙니다.",
+    "error_unknown": "오류가 발생했습니다."
+  },
   "expandable_description": {
     "expand": "자세히 보기",
     "collapse": "접기"

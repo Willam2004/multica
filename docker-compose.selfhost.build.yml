@@ -7,15 +7,24 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      network: host
       args:
         VERSION: ${VERSION:-dev}
         COMMIT: ${COMMIT:-unknown}
         DATE: ${DATE:-unknown}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-}
 
   frontend:
     image: multica-web:dev
     build:
       context: .
       dockerfile: Dockerfile.web
+      network: host
       args:
         NEXT_PUBLIC_APP_VERSION: dev
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-}
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}

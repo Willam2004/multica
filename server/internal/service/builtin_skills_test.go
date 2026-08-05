@@ -221,6 +221,9 @@ func TestWorkingOnIssuesSkillCoversIssueLoopContracts(t *testing.T) {
 	if got := strings.TrimSpace(fm["allowed-tools"]); !strings.Contains(got, "Bash(multica *)") {
 		t.Errorf("allowed-tools = %q, want access to the Multica CLI", got)
 	}
+	if got := strings.TrimSpace(fm["allowed-tools"]); !strings.Contains(got, "Bash(a1 *)") {
+		t.Errorf("allowed-tools = %q, want access to the unified Aone CLI", got)
+	}
 
 	// Contract anchors only — exact file:line citations live in the skill's
 	// references/source-map.md, not here, so a downstream main merge that
@@ -232,6 +235,10 @@ func TestWorkingOnIssuesSkillCoversIssueLoopContracts(t *testing.T) {
 		"This is a default, not",
 		"Use a routable issue key in the PR title, body, or branch",
 		"include the PR URL when a PR exists",
+		"Aone repositories: use `a1` exclusively",
+		"a1 repo mr create",
+		"only after the required `a1` command",
+		"Never translate an\n`aone-code` login/token failure into a blocker for the `a1` path",
 		"Closes MUL-2759",
 		"--status backlog",
 		"pr_url",

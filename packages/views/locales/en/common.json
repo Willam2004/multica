@@ -72,6 +72,21 @@
     "error_not_member": "You're signed in to a Multica account that isn't a member of this workspace.",
     "error_unknown": "Something went wrong. Try again, and if the problem persists, contact the workspace admin."
   },
+  "dingtalk_bind": {
+    "page_title": "Link your DingTalk account",
+    "redeeming": "Linking your account…",
+    "needs_auth_description": "Sign in to Multica to link this DingTalk account to your Multica user.",
+    "sign_in": "Sign in",
+    "done_title": "You're linked.",
+    "done_description": "Your next message to the DingTalk bot will go to the routing agent. You can close this tab.",
+    "error_title": "Couldn't complete the link",
+    "error_admin_hint": "Message the DingTalk bot again to get a fresh link.",
+    "error_missing_token": "The link is missing its token. Message the bot again.",
+    "error_expired": "This link is invalid or expired. Message the bot again to get a new one.",
+    "error_already_bound": "This DingTalk account is already linked to another Multica user.",
+    "error_not_member": "Your Multica account is not a member of this workspace.",
+    "error_unknown": "Something went wrong. Try again or contact the workspace admin."
+  },
   "expandable_description": {
     "expand": "Show more",
     "collapse": "Show less"
