@@ -7,6 +7,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      network: host
       args:
         VERSION: ${VERSION:-dev}
         COMMIT: ${COMMIT:-unknown}
@@ -17,5 +18,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.web
+      network: host
       args:
         NEXT_PUBLIC_APP_VERSION: dev

@@ -16,7 +16,7 @@ COPY packages/eslint-config/package.json packages/eslint-config/
 
 RUN corepack enable && \
     PNPM_VERSION="$(node -p 'require("./package.json").packageManager')" && \
-    corepack prepare "$PNPM_VERSION" --activate
+    COREPACK_NPM_REGISTRY=https://registry.npmmirror.com corepack prepare "$PNPM_VERSION" --activate
 RUN pnpm install --frozen-lockfile
 
 # --- Build ---
@@ -29,7 +29,7 @@ WORKDIR /app
 COPY package.json ./
 RUN corepack enable && \
     PNPM_VERSION="$(node -p 'require("./package.json").packageManager')" && \
-    corepack prepare "$PNPM_VERSION" --activate
+    COREPACK_NPM_REGISTRY=https://registry.npmmirror.com corepack prepare "$PNPM_VERSION" --activate
 
 # Copy installed dependencies (preserves pnpm symlink structure)
 COPY --from=deps /app ./
