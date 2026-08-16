@@ -5205,8 +5205,36 @@ func gateResumeToReusedWorkdir(task *Task, taskCtx *execenv.TaskContextForEnv, e
 // terminal file raced and dropped the session (MUL-4886). Both proofs this
 // function reads — the env-root provenance and the workdir task-context marker
 // — are written at Prepare time, so neither depends on completion ordering.
-func shouldReusePriorWorkdir(task Task, localAssignment *localDirectoryAssignment, workspacesRoot string) bool {
+// Bump the marker whenever the shell-visible identity contract changes. A
+// prior Codex rollout retains its shell snapshot, so reusing a v1 workdir after
+// adding A1_CONFIG_DIR would keep hiding the host a1 login even though the new
+// child process environment is correct.
+const realUserHomeEnvMarkerRelPath = ".multica/real_user_home_env_v2"
+
+func hasRealUserHomeEnvMarker(workdir string) bool {
+	info, err := os.Stat(filepath.Join(workdir, realUserHomeEnvMarkerRelPath))
+	return err == nil && info.Mode().IsRegular()
+}
+
+func writeRealUserHomeEnvMarker(workdir string) error {
+	path := filepath.Join(workdir, realUserHomeEnvMarkerRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte("v2\n"), 0o644)
+}
+
+func shouldReusePriorWorkdir(task Task, localAssignment *localDirectoryAssignment, workspacesRoot, provider string) bool {
 	if task.PriorWorkDir == "" || localAssignment != nil {
+		return false
+	}
+	// Codex persists a shell snapshot in its resumed session. Sessions created
+	// before the daemon pinned the real user HOME can therefore restore the old
+	// per-task HOME and hide host credentials (notably ~/.config/a1/auth.yaml),
+	// even though the new child environment is correct. Refuse that one legacy
+	// resume and start a fresh session; environments launched under the new
+	// policy receive this marker below and remain reusable afterwards.
+	if provider == "codex" && !hasRealUserHomeEnvMarker(task.PriorWorkDir) {
 		return false
 	}
 	if !task.IsLeaderTask {
@@ -5842,7 +5870,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			defer d.unmarkActiveCodexStore(store)
 		}
 	}
-	if shouldReusePriorWorkdir(task, localAssignment, d.cfg.WorkspacesRoot) {
+	if shouldReusePriorWorkdir(task, localAssignment, d.cfg.WorkspacesRoot, provider) {
 		var err error
 		env, err = d.reuseExecutionEnvironment(prepareCtx, execenv.ReuseParams{
 			WorkspacesRoot:        d.cfg.WorkspacesRoot,
@@ -5899,7 +5927,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		d.markActiveEnvRoot(env.RootDir)
 		defer d.unmarkActiveEnvRoot(env.RootDir)
 	}
-	taskTempDir, err := ensureTaskTempDir(env.RootDir, task.WorkspaceID, task.ID)
+	taskTempDir, err := ensureTaskTempDir(d.cfg.TaskTempRoot, task.WorkspaceID, task.ID)
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("prepare task temp dir: %w", err)
 	}
@@ -6002,6 +6030,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		"TMPDIR":               taskTempDir,
 		"TMP":                  taskTempDir,
 		"TEMP":                 taskTempDir,
+	}
+	// Pin the daemon user's real HOME and XDG base directories explicitly on
+	// every agent child. Relying only on ambient inheritance is too fragile:
+	// provider wrappers and resumed environments created by older daemons have
+	// historically redirected HOME to <envRoot>/home, which makes host CLI
+	// logins (a1, gh, aws, kubectl, ...) appear missing inside the task. HOME is
+	// already blocked from agent custom_env below, so this is the authoritative
+	// runtime-owner identity boundary rather than a user-overridable setting.
+	if err := pinTaskUserHomeEnv(agentEnv); err != nil {
+		return TaskResult{}, fmt.Errorf("pin task user home: %w", err)
+	}
+	if provider == "codex" && !env.LocalDirectory {
+		if err := writeRealUserHomeEnvMarker(env.WorkDir); err != nil {
+			return TaskResult{}, fmt.Errorf("record real user home environment policy: %w", err)
+		}
 	}
 	if checkoutMode := repoCheckoutModeFor(provider, runtime.GOOS); checkoutMode != "" {
 		agentEnv[repoCheckoutModeEnv] = checkoutMode
@@ -7473,10 +7516,10 @@ func composeOpenclawIncludeRoots(addRoot, userValue string) (string, bool) {
 	return strings.Join(parts, string(os.PathListSeparator)), true
 }
 
-func ensureTaskTempDir(envRoot string, workspaceID string, taskID string) (string, error) {
-	envRoot = strings.TrimSpace(envRoot)
-	if envRoot == "" {
-		return "", errors.New("env root is empty")
+func ensureTaskTempDir(tempRoot string, workspaceID string, taskID string) (string, error) {
+	tempRoot = strings.TrimSpace(tempRoot)
+	if tempRoot == "" {
+		tempRoot = socketSafeTempBaseDir()
 	}
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" {
@@ -7486,7 +7529,10 @@ func ensureTaskTempDir(envRoot string, workspaceID string, taskID string) (strin
 	if taskID == "" {
 		return "", errors.New("task id is empty")
 	}
-	dir, err := os.MkdirTemp(socketSafeTempBaseDir(), "multica-task-")
+	if err := os.MkdirAll(tempRoot, 0o700); err != nil {
+		return "", fmt.Errorf("create task temp root: %w", err)
+	}
+	dir, err := os.MkdirTemp(tempRoot, "multica-task-")
 	if err != nil {
 		return "", err
 	}
@@ -7514,10 +7560,45 @@ func isBlockedEnvKey(key string) bool {
 		return true
 	}
 	switch upper {
-	case "HOME", "PATH", "USER", "SHELL", "TERM", "TMPDIR", "TMP", "TEMP", "CODEX_HOME", "REASONIX_STATE_HOME", "CURSOR_DATA_DIR", execenv.CursorMcpAuthSourceEnv, "OPENCLAW_CONFIG_PATH", "OPENCLAW_INCLUDE_ROOTS":
+	case "HOME", "PATH", "USER", "SHELL", "TERM", "TMPDIR", "TMP", "TEMP", "CODEX_HOME", "A1_CONFIG_DIR", "REASONIX_STATE_HOME", "CURSOR_DATA_DIR", execenv.CursorMcpAuthSourceEnv, "OPENCLAW_CONFIG_PATH", "OPENCLAW_INCLUDE_ROOTS":
 		return true
 	}
 	return false
+}
+
+// pinTaskUserHomeEnv makes the daemon user's config roots explicit in the
+// child environment. XDG variables preserve daemon-level overrides when set;
+// otherwise they use the freedesktop defaults below HOME. Keeping this in the
+// launch layer applies the same credential-discovery contract to every agent
+// provider, including reused task environments.
+func pinTaskUserHomeEnv(agentEnv map[string]string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve daemon user home: %w", err)
+	}
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return errors.New("daemon user home is empty")
+	}
+
+	agentEnv["HOME"] = home
+	// a1 supports A1_CONFIG_DIR as its authoritative configuration root. Pin it
+	// independently of HOME so provider shell snapshots cannot make a valid
+	// daemon-host login disappear by restoring an older isolated HOME.
+	agentEnv["A1_CONFIG_DIR"] = filepath.Join(home, ".config", "a1")
+	for key, fallback := range map[string]string{
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_CACHE_HOME":  filepath.Join(home, ".cache"),
+		"XDG_DATA_HOME":   filepath.Join(home, ".local", "share"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	} {
+		value := strings.TrimSpace(os.Getenv(key))
+		if value == "" {
+			value = fallback
+		}
+		agentEnv[key] = value
+	}
+	return nil
 }
 
 // layerCustomEnvAndHermesHome applies the agent's custom_env onto the child env
