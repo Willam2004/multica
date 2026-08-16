@@ -1270,6 +1270,22 @@ func (h *Handler) codeMRSyncRuntimeID(ctx context.Context, issue db.Issue, row d
 			return uuidToString(agent.RuntimeID)
 		}
 	}
+
+	// Historical/external links are not always created by an agent and the
+	// issue may no longer be assigned to one. Status refresh only needs a
+	// reachable daemon with the workspace's Aone credentials, so fall back to
+	// any online runtime in the same workspace instead of leaving those links
+	// permanently at "unknown".
+	runtimes, err := h.Queries.ListAgentRuntimes(ctx, issue.WorkspaceID)
+	if err != nil {
+		slog.Warn("code: failed to list fallback runtimes for MR sync", "workspace_id", uuidToString(issue.WorkspaceID), "error", err)
+		return ""
+	}
+	for _, runtime := range runtimes {
+		if runtime.Status == "online" {
+			return uuidToString(runtime.ID)
+		}
+	}
 	return ""
 }
 
