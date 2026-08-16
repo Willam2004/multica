@@ -288,9 +288,23 @@ func externalPullRequestToResponse(p db.ExternalPullRequest) GitHubPullRequestRe
 	parts := strings.Split(p.RepositoryPath, "/")
 	repoName := parts[len(parts)-1]
 	repoOwner := strings.Join(parts[:len(parts)-1], "/")
-	// Link-only record: no live status is fetched, so the card degrades to
-	// the "external, status unknown" display via SnapshotAvailable=false.
-	snapshotAvailable := false
+	createdAt := p.CreatedAt
+	if p.PrCreatedAt.Valid {
+		createdAt = p.PrCreatedAt
+	}
+	updatedAt := p.UpdatedAt
+	if p.PrUpdatedAt.Valid {
+		updatedAt = p.PrUpdatedAt
+	}
+	snapshotAvailable := p.LastSyncAt.Valid
+	var mergeStateStatus *string
+	if p.ReadyToMerge.Valid {
+		state := "blocked"
+		if p.ReadyToMerge.Bool {
+			state = "clean"
+		}
+		mergeStateStatus = &state
+	}
 	return GitHubPullRequestResponse{
 		ID:                     uuidToString(p.ID),
 		Provider:               p.Provider,
@@ -299,10 +313,19 @@ func externalPullRequestToResponse(p db.ExternalPullRequest) GitHubPullRequestRe
 		RepoName:               repoName,
 		Number:                 p.ReviewNumber,
 		Title:                  p.Title,
+		State:                  p.State,
 		HtmlURL:                p.HtmlUrl,
-		PRCreatedAt:            timestampToString(p.CreatedAt),
-		PRUpdatedAt:            timestampToString(p.UpdatedAt),
+		Branch:                 textToPtr(p.SourceBranch),
+		AuthorLogin:            textToPtr(p.AuthorLogin),
+		PRCreatedAt:            timestampToString(createdAt),
+		PRUpdatedAt:            timestampToString(updatedAt),
+		MergeStateStatus:       mergeStateStatus,
 		SnapshotAvailable:      &snapshotAvailable,
+		SnapshotFetchedAt:      timestampToPtr(p.LastSyncAt),
+		ReadyToMerge:           boolToPtr(p.ReadyToMerge),
+		CommentCount:           p.CommentCount,
+		UnresolvedCommentCount: p.UnresolvedCommentCount,
+		SyncError:              textToPtr(p.SyncError),
 		FailedCheckNames:       []string{},
 	}
 }
@@ -1057,6 +1080,7 @@ func (h *Handler) ListPullRequestsForIssue(w http.ResponseWriter, r *http.Reques
 		out = append(out, vcsPullRequestRowToResponse(row))
 	}
 	for _, row := range externalRows {
+		h.maybeRequestCodeMRSync(r.Context(), issue, row)
 		out = append(out, externalPullRequestToResponse(row))
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -1176,6 +1200,7 @@ func (h *Handler) autoLinkCodePullRequestsFromText(ctx context.Context, issue db
 	// partial failure — otherwise rows created before the error would sit in
 	// the DB without any notification.
 	for _, row := range linked {
+		h.maybeRequestCodeMRSync(ctx, issue, row)
 		h.publish(protocol.EventPullRequestLinked, uuidToString(issue.WorkspaceID), actorType, actorID, map[string]any{
 			"pull_request":     externalPullRequestToResponse(row),
 			"linked_issue_ids": []string{uuidToString(issue.ID)},
@@ -1221,6 +1246,56 @@ func (g *codeDiscoveryGate) allow(issueKey string) bool {
 
 func (h *Handler) shouldRunCodeDiscovery(issue db.Issue) bool {
 	return h.codeDiscovery.allow(uuidToString(issue.ID))
+}
+
+func (h *Handler) codeMRSyncRuntimeID(ctx context.Context, issue db.Issue, row db.ExternalPullRequest) string {
+	candidates := make([]pgtype.UUID, 0, 2)
+	if row.CreatedByType == "agent" && row.CreatedByID.Valid {
+		candidates = append(candidates, row.CreatedByID)
+	}
+	if issue.AssigneeType.Valid && issue.AssigneeType.String == "agent" && issue.AssigneeID.Valid {
+		candidates = append(candidates, issue.AssigneeID)
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		key := uuidToString(candidate)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
+			ID: candidate, WorkspaceID: issue.WorkspaceID,
+		})
+		if err == nil && agent.RuntimeID.Valid && agent.ArchivedAt.Valid == false {
+			return uuidToString(agent.RuntimeID)
+		}
+	}
+	return ""
+}
+
+func (h *Handler) maybeRequestCodeMRSync(ctx context.Context, issue db.Issue, row db.ExternalPullRequest) {
+	if h.CodeMRSync == nil || row.Provider != "code" {
+		return
+	}
+	runtimeID := h.codeMRSyncRuntimeID(ctx, issue, row)
+	if runtimeID == "" {
+		return
+	}
+	marked, err := h.Queries.MarkExternalPullRequestSyncRequested(ctx, db.MarkExternalPullRequestSyncRequestedParams{
+		ID: row.ID, WorkspaceID: issue.WorkspaceID,
+	})
+	if err != nil {
+		if !isNotFound(err) {
+			slog.Warn("code: failed to mark MR sync requested", "external_pull_request_id", uuidToString(row.ID), "error", err)
+		}
+		return
+	}
+	h.CodeMRSync.NotifyCodeMRSync(protocol.CodeMRSyncPayload{
+		RuntimeID:             runtimeID,
+		ExternalPullRequestID: uuidToString(marked.ID),
+		RepositoryPath:        marked.RepositoryPath,
+		ReviewNumber:          marked.ReviewNumber,
+	})
 }
 
 func (h *Handler) discoverCodePullRequestsForIssue(ctx context.Context, issue db.Issue) error {

@@ -40,6 +40,7 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/featureflag"
 	"github.com/multica-ai/multica/server/pkg/llm"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 // randomID returns a random 16-byte hex string used as a request ID for
@@ -152,6 +153,11 @@ type DaemonPendingWorkNotifier interface {
 	NotifyPendingWork(runtimeID, kind string)
 }
 
+// CodeMRSyncNotifier dispatches an authenticated a1 query to a daemon runtime.
+type CodeMRSyncNotifier interface {
+	NotifyCodeMRSync(payload protocol.CodeMRSyncPayload)
+}
+
 type Handler struct {
 	Queries                *db.Queries
 	DB                     dbExecutor
@@ -186,6 +192,7 @@ type Handler struct {
 	// Pointer-typed so the shallow Handler copy in beginIssueTableSnapshot
 	// does not copy a lock.
 	codeDiscovery *codeDiscoveryGate
+	CodeMRSync    CodeMRSyncNotifier
 	// ModelCatalogCache serves the last known good model list for a runtime so
 	// the picker can render without waiting for a daemon round trip
 	// (stale-while-revalidate, MUL-5444). Nil-safe: every call site treats a nil
@@ -361,6 +368,7 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 		DaemonProfileRefresh:         daemonProfileRefresh,
 		DaemonWorkspaceRefresh:       daemonWorkspaceRefresh,
 		codeDiscovery:                newCodeDiscoveryGate(),
+		CodeMRSync:                   daemonHub,
 		Bus:                          bus,
 		TaskService:                  taskSvc,
 		IssueService:                 service.NewIssueService(queries, txStarter, bus, analyticsClient, taskSvc),
