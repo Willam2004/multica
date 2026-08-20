@@ -145,6 +145,7 @@ func TestBuildMetaSkillContentSlimKindMatrix(t *testing.T) {
 		}},
 		{"## Issue Metadata", issueKinds},
 		{"## Instruction Precedence", issueKinds},
+		{"## Execution Efficiency", issueKinds},
 		{"## Sub-issue Creation", issueKinds},
 		// Quick-create included: it used to be skipped here and carry its own
 		// copy in issue_context.md, which nothing read. One index, one place.

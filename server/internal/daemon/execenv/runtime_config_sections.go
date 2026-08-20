@@ -612,6 +612,19 @@ func writeWorkflowIssue(b *strings.Builder, ctx TaskContextForEnv) {
 	}
 }
 
+// writeExecutionEfficiency emits the standing round-trip budget rules for
+// issue work. They target the measured shape of slow runs: many tiny model
+// round-trips, cold-start re-exploration of a reused workdir, and long-tail
+// verification that fails only after the expensive steps. Issue kind only:
+// chat/quick-create/autopilot turns already carry their own tight contracts.
+func writeExecutionEfficiency(b *strings.Builder) {
+	b.WriteString("## Execution Efficiency\n\n")
+	b.WriteString("- Batch independent tool calls into one turn (parallel reads, independent commands) instead of one call per round-trip: every round-trip re-processes the whole conversation, so many tiny steps are the biggest source of slow runs.\n")
+	b.WriteString("- Prefer a few coarse steps over many micro-steps; do not narrate every intermediate decision.\n")
+	b.WriteString("- Run the cheapest check that can fail (narrow test, lint, build) before expensive ones (full suite, dependency sync, deploys).\n")
+	b.WriteString("- When the turn message carries a prior work state block, continue from that state instead of re-exploring; verify only what you change.\n\n")
+}
+
 // writeSubIssueCreation emits the Sub-issue Creation section.
 //
 // MUL-5442 demotes the full todo/backlog/stage playbook to the
@@ -776,6 +789,7 @@ func writeOutput(b *strings.Builder, kind taskKind, ctx TaskContextForEnv) {
 //	Project Context       |    △    |   △    |     △     |      △       |  △
 //	Issue Metadata        |    ✓    |   ✓    |     —     |      —       |  —
 //	Instruction Precedence|    —    |   ✓    |     —     |      —       |  —
+//	Execution Efficiency  |    ✓    |   ✓    |     —     |      —       |  —
 //	Sub-issue Creation    |    ✓    |   ✓    |     —     |      —       |  —
 //	Skills                |    ✓    |   ✓    |     ✓    |      ✓       |  ✓
 //	Mentions              |    ✓    |   ✓    |     —     |      —       |  —
@@ -835,6 +849,10 @@ func buildMetaSkillContentSlim(provider string, ctx TaskContextForEnv) string {
 		writeWorkflowAutopilot(&b, ctx)
 	case kindIssue:
 		writeWorkflowIssue(&b, ctx)
+	}
+
+	if kind == kindIssue {
+		writeExecutionEfficiency(&b)
 	}
 
 	if kind.hasIssueContext() && ctx.IssueID != "" {

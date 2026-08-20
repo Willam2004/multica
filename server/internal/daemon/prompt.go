@@ -76,6 +76,12 @@ const (
 // Returns "" when none of the blocks apply.
 func perTurnContextBlocks(task Task) string {
 	var b strings.Builder
+	if task.PriorWorkdirState != "" {
+		b.WriteString("## Prior work state (reused workdir, fresh session)\n\n")
+		b.WriteString("This workdir carries over from an earlier run on this issue, but the prior conversation could NOT be resumed — you have no memory of it. The git state below is the workdir as this run found it. Continue from that state instead of re-exploring the project from scratch: do not re-read configs or docs just to re-establish context, and do not re-diagnose drift the snapshot already explains; verify only what you change.\n\n")
+		b.WriteString(task.PriorWorkdirState)
+		b.WriteString("\n")
+	}
 	if task.PriorSessionResumeUnavailable {
 		b.WriteString(sessionContinuityNoticeFor(task))
 	}
@@ -336,6 +342,12 @@ func buildCommentPrompt(task Task, provider string) string {
 			fmt.Fprintf(&b, "Fetch each id you still need directly: `multica issue comment list %s --thread <comment-id> --tail 30 --compact --output json`. `--thread` accepts a reply id, not just a thread root, so you do not need to know which thread the comment lives in. If it is older than those 30 replies, page back with the `Next reply cursor` values (`--before` / `--before-id`) until it appears. Do not finish this turn until every id above is accounted for.\n\n",
 				task.IssueID)
 		}
+		// Duplicate-dispatch rule: a leader sometimes re-posts a delegation that
+		// is already in flight; the platform then delivers it here as the
+		// trigger (or a coalesced comment) of a run continuing the same work.
+		// Naming the pattern keeps the dedup to one line instead of a
+		// re-planning round-trip.
+		b.WriteString("Duplicate-dispatch rule: if the triggering comment (or a coalesced one) repeats a delegation or instruction that your session memory, the prior work state block, or your own earlier comments show is already being executed, treat it as a duplicate dispatch — continue the existing plan and say so in one line; do not restart, re-plan, or re-explore from scratch.\n\n")
 		if taskIsSquadLeader(task) {
 			fmt.Fprintf(&b, "⚠️ **Squad leader no_action rule:** If you decide no action is needed, call `multica squad activity %s no_action --reason \"...\"` and EXIT. DO NOT post any comment — not even one that says \"no action needed\" or \"exiting silently\". The squad activity call records your decision; a comment is redundant noise.\n\n", task.IssueID)
 		}

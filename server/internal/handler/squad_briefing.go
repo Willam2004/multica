@@ -131,7 +131,12 @@ const squadOperatingProtocolHardRules = `Hard rules:
   work, the agent runs twice in parallel (once from the mention, once
   from the assignment). Pick exactly one path: either delegate by
   @mention on this issue, or create a ` + "`" + `todo` + "`" + ` child issue assigned to
-  them. Never both for the same work.`
+  them. Never both for the same work.
+- Do NOT re-delegate work that is already in flight. If the trigger that
+  woke you repeats a delegation a member is still executing (no
+  concluding update on the issue yet), record ` + "`" + `no_action` + "`" + ` with that
+  reason and exit instead of posting a duplicate mention — a duplicate
+  delegation costs the member a whole turn of deduplication.`
 
 // squadOperatingProtocolFor assembles the protocol, selecting the parent-status
 // responsibility that matches this leader's actual authority over the issue.
