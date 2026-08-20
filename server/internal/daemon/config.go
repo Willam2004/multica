@@ -93,6 +93,7 @@ type Config struct {
 	Profile                        string                // profile name (empty = default)
 	Agents                         map[string]AgentEntry // keyed by provider: claude, codebuddy, codex, copilot, opencode, openclaw, hermes, pi, cursor, kimi, reasonix, kiro, antigravity, qoder, qoderclicn, traecli, grok, qwen, qwenpaw
 	WorkspacesRoot                 string                // base path for execution envs (default: ~/multica_workspaces)
+	TaskTempRoot                   string                // base path for per-task temporary directories (default: system temp)
 	KeepEnvAfterTask               bool                  // preserve env after task for debugging
 	HealthPort                     int                   // local HTTP port for health checks (default: 19514)
 	MaxConcurrentTasks             int                   // max tasks running in parallel (default: 20)
@@ -384,6 +385,13 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	taskTempRoot := strings.TrimSpace(os.Getenv("MULTICA_TASK_TEMP_ROOT"))
+	if taskTempRoot != "" {
+		taskTempRoot, err = filepath.Abs(taskTempRoot)
+		if err != nil {
+			return Config{}, fmt.Errorf("resolve task temp root: %w", err)
+		}
+	}
 
 	// Health port: override > default
 	healthPort := DefaultHealthPort
@@ -466,6 +474,7 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		Profile:                        profile,
 		Agents:                         agents,
 		WorkspacesRoot:                 workspacesRoot,
+		TaskTempRoot:                   taskTempRoot,
 		KeepEnvAfterTask:               keepEnv,
 		GCEnabled:                      gcEnabled,
 		GCInterval:                     gcInterval,
