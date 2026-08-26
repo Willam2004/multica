@@ -294,6 +294,7 @@ type ChannelChatSessionBinding struct {
 	LastThreadID   pgtype.Text        `json:"last_thread_id"`
 	Config         []byte             `json:"config"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	PendingFresh   bool               `json:"pending_fresh"`
 }
 
 type ChannelInboundAudit struct {
@@ -505,6 +506,33 @@ type DaemonToken struct {
 	DaemonID    string             `json:"daemon_id"`
 	ExpiresAt   pgtype.Timestamptz `json:"expires_at"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
+type ExternalPullRequest struct {
+	ID                     pgtype.UUID        `json:"id"`
+	WorkspaceID            pgtype.UUID        `json:"workspace_id"`
+	IssueID                pgtype.UUID        `json:"issue_id"`
+	Provider               string             `json:"provider"`
+	RepositoryPath         string             `json:"repository_path"`
+	ReviewNumber           int32              `json:"review_number"`
+	Title                  string             `json:"title"`
+	HtmlUrl                string             `json:"html_url"`
+	CreatedByType          string             `json:"created_by_type"`
+	CreatedByID            pgtype.UUID        `json:"created_by_id"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	State                  string             `json:"state"`
+	SourceBranch           pgtype.Text        `json:"source_branch"`
+	TargetBranch           pgtype.Text        `json:"target_branch"`
+	AuthorLogin            pgtype.Text        `json:"author_login"`
+	PrCreatedAt            pgtype.Timestamptz `json:"pr_created_at"`
+	PrUpdatedAt            pgtype.Timestamptz `json:"pr_updated_at"`
+	ReadyToMerge           pgtype.Bool        `json:"ready_to_merge"`
+	CommentCount           int32              `json:"comment_count"`
+	UnresolvedCommentCount int32              `json:"unresolved_comment_count"`
+	SyncRequestedAt        pgtype.Timestamptz `json:"sync_requested_at"`
+	LastSyncAt             pgtype.Timestamptz `json:"last_sync_at"`
+	SyncError              pgtype.Text        `json:"sync_error"`
 }
 
 type Feedback struct {
@@ -726,6 +754,32 @@ type IssueVcsPullRequest struct {
 	LinkedByType  pgtype.Text        `json:"linked_by_type"`
 	LinkedByID    pgtype.UUID        `json:"linked_by_id"`
 	LinkedAt      pgtype.Timestamptz `json:"linked_at"`
+}
+
+type IssueView struct {
+	ID                pgtype.UUID        `json:"id"`
+	WorkspaceID       pgtype.UUID        `json:"workspace_id"`
+	OwnerID           pgtype.UUID        `json:"owner_id"`
+	Name              string             `json:"name"`
+	ScopeType         string             `json:"scope_type"`
+	ScopeID           pgtype.UUID        `json:"scope_id"`
+	ScopeVariant      pgtype.Text        `json:"scope_variant"`
+	Visibility        string             `json:"visibility"`
+	DefinitionVersion int32              `json:"definition_version"`
+	Query             []byte             `json:"query"`
+	Display           []byte             `json:"display"`
+	Revision          int32              `json:"revision"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type IssueViewPreference struct {
+	WorkspaceID pgtype.UUID        `json:"workspace_id"`
+	UserID      pgtype.UUID        `json:"user_id"`
+	ScopeType   string             `json:"scope_type"`
+	ScopeID     pgtype.UUID        `json:"scope_id"`
+	Prefs       []byte             `json:"prefs"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
 }
 
 type LarkBindingToken struct {

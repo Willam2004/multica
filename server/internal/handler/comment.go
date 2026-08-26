@@ -1876,6 +1876,13 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to create comment: "+err.Error())
 		return
 	}
+	if err := h.autoLinkCodePullRequestsFromText(r.Context(), issue, authorType, authorID, comment.Content); err != nil {
+		slog.Warn("code: failed to auto-link pull request from comment", append(logger.RequestAttrs(r),
+			"error", err,
+			"issue_id", issueID,
+			"comment_id", uuidToString(comment.ID),
+		)...)
+	}
 
 	// Link uploaded attachments to this comment.
 	if len(attachmentIDs) > 0 {
@@ -2678,6 +2685,12 @@ func (h *Handler) computeCommentAgentTriggers(ctx context.Context, issue db.Issu
 				}
 			}
 			return triggers, nil
+		}
+		// A plain member-to-member reply must not start the issue assignee just
+		// because the thread has no agent owner. Explicit mentions and existing
+		// conversation owners were already resolved above.
+		if parentComment.AuthorType == "member" {
+			return nil, nil
 		}
 	}
 

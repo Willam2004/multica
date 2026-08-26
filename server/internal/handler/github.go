@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -134,6 +135,12 @@ type GitHubPullRequestResponse struct {
 	Additions    int32 `json:"additions"`
 	Deletions    int32 `json:"deletions"`
 	ChangedFiles int32 `json:"changed_files"`
+	// Code platform snapshot fields populated by the daemon's authenticated a1
+	// CLI. GitHub and token-based providers omit these additive fields.
+	ReadyToMerge           *bool   `json:"ready_to_merge,omitempty"`
+	CommentCount           int32   `json:"comment_count,omitempty"`
+	UnresolvedCommentCount int32   `json:"unresolved_comment_count,omitempty"`
+	SyncError              *string `json:"sync_error,omitempty"`
 }
 
 type GitHubConnectResponse struct {
@@ -275,6 +282,59 @@ func issuePullRequestRowToResponse(p db.ListPullRequestsByIssueRow, snapshotEnab
 		resp.SnapshotFetchedAt = timestampToPtr(p.SnapshotFetchedAt)
 	}
 	return resp
+}
+
+func externalPullRequestToResponse(p db.ExternalPullRequest) GitHubPullRequestResponse {
+	parts := strings.Split(p.RepositoryPath, "/")
+	repoName := parts[len(parts)-1]
+	repoOwner := strings.Join(parts[:len(parts)-1], "/")
+	createdAt := p.CreatedAt
+	if p.PrCreatedAt.Valid {
+		createdAt = p.PrCreatedAt
+	}
+	updatedAt := p.UpdatedAt
+	if p.PrUpdatedAt.Valid {
+		updatedAt = p.PrUpdatedAt
+	}
+	snapshotAvailable := p.LastSyncAt.Valid
+	var mergeStateStatus *string
+	if p.ReadyToMerge.Valid {
+		state := "blocked"
+		if p.ReadyToMerge.Bool {
+			state = "clean"
+		}
+		mergeStateStatus = &state
+	}
+	return GitHubPullRequestResponse{
+		ID:                     uuidToString(p.ID),
+		Provider:               p.Provider,
+		WorkspaceID:            uuidToString(p.WorkspaceID),
+		RepoOwner:              repoOwner,
+		RepoName:               repoName,
+		Number:                 p.ReviewNumber,
+		Title:                  p.Title,
+		State:                  p.State,
+		HtmlURL:                p.HtmlUrl,
+		Branch:                 textToPtr(p.SourceBranch),
+		AuthorLogin:            textToPtr(p.AuthorLogin),
+		PRCreatedAt:            timestampToString(createdAt),
+		PRUpdatedAt:            timestampToString(updatedAt),
+		MergeStateStatus:       mergeStateStatus,
+		SnapshotAvailable:      &snapshotAvailable,
+		SnapshotFetchedAt:      timestampToPtr(p.LastSyncAt),
+		ReadyToMerge:           boolToPtr(p.ReadyToMerge),
+		CommentCount:           p.CommentCount,
+		UnresolvedCommentCount: p.UnresolvedCommentCount,
+		SyncError:              textToPtr(p.SyncError),
+		FailedCheckNames:       []string{},
+	}
+}
+
+func boolToPtr(v pgtype.Bool) *bool {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Bool
 }
 
 func currentGitHubSnapshotAvailable(
@@ -964,6 +1024,29 @@ func (h *Handler) ListPullRequestsForIssue(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	externalRows, err := h.Queries.ListExternalPullRequestsByIssue(r.Context(), db.ListExternalPullRequestsByIssueParams{
+		WorkspaceID: issue.WorkspaceID,
+		IssueID:     issue.ID,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list external pull requests")
+		return
+	}
+	// Backfill scan (loads up to thousands of comments) is throttled to one
+	// run per issue per cooldown.
+	if h.shouldRunCodeDiscovery(issue) {
+		if err := h.discoverCodePullRequestsForIssue(r.Context(), issue); err != nil {
+			slog.Warn("code: failed to discover pull requests from issue content",
+				"error", err,
+				"issue_id", uuidToString(issue.ID),
+			)
+		} else if fresh, ferr := h.Queries.ListExternalPullRequestsByIssue(r.Context(), db.ListExternalPullRequestsByIssueParams{
+			WorkspaceID: issue.WorkspaceID,
+			IssueID:     issue.ID,
+		}); ferr == nil {
+			externalRows = fresh
+		}
+	}
 	rows, err := h.Queries.ListPullRequestsByIssue(r.Context(), issue.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list pull requests")
@@ -996,10 +1079,264 @@ func (h *Handler) ListPullRequestsForIssue(w http.ResponseWriter, r *http.Reques
 	for _, row := range vcsRows {
 		out = append(out, vcsPullRequestRowToResponse(row))
 	}
+	for _, row := range externalRows {
+		h.maybeRequestCodeMRSync(r.Context(), issue, row)
+		out = append(out, externalPullRequestToResponse(row))
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].PRCreatedAt > out[j].PRCreatedAt
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"pull_requests": out})
+}
+
+type codeReviewReference struct {
+	RepositoryPath string
+	ReviewNumber   int32
+	URL            string
+}
+
+func parseCodeReviewURL(raw string) (codeReviewReference, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "code.alibaba-inc.com") || u.User != nil {
+		return codeReviewReference{}, errors.New("expected an https://code.alibaba-inc.com/.../codereview/<id> URL")
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[len(parts)-2] != "codereview" {
+		return codeReviewReference{}, errors.New("expected an https://code.alibaba-inc.com/.../codereview/<id> URL")
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return codeReviewReference{}, errors.New("invalid Code repository path")
+		}
+	}
+	number, err := strconv.ParseInt(parts[len(parts)-1], 10, 32)
+	if err != nil || number <= 0 {
+		return codeReviewReference{}, errors.New("Code review id must be a positive integer")
+	}
+	return codeReviewReference{
+		RepositoryPath: strings.Join(parts[:len(parts)-2], "/"),
+		ReviewNumber:   int32(number),
+		URL:            "https://code.alibaba-inc.com/" + strings.Join(parts, "/"),
+	}, nil
+}
+
+var codeReviewURLRe = regexp.MustCompile(`(?i)https://code\.alibaba-inc\.com/[^\s<>"']+`)
+
+func extractCodeReviewReferences(texts ...string) []codeReviewReference {
+	seen := make(map[string]struct{})
+	refs := make([]codeReviewReference, 0)
+	for _, text := range texts {
+		for _, candidate := range codeReviewURLRe.FindAllString(text, -1) {
+			candidate = strings.TrimRight(candidate, ".,;:!?)]}")
+			ref, err := parseCodeReviewURL(candidate)
+			if err != nil {
+				continue
+			}
+			if _, ok := seen[ref.URL]; ok {
+				continue
+			}
+			seen[ref.URL] = struct{}{}
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+func actorUUID(actorID string) pgtype.UUID {
+	if actorID == "" {
+		return pgtype.UUID{}
+	}
+	parsed, err := parseStrictUUID(actorID)
+	if err != nil {
+		return pgtype.UUID{}
+	}
+	return parsed
+}
+
+func (h *Handler) linkCodePullRequestsFromText(ctx context.Context, issue db.Issue, actorType, actorID string, texts ...string) ([]db.ExternalPullRequest, error) {
+	refs := extractCodeReviewReferences(texts...)
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	existingRows, err := h.Queries.ListExternalPullRequestsByIssue(ctx, db.ListExternalPullRequestsByIssueParams{
+		WorkspaceID: issue.WorkspaceID,
+		IssueID:     issue.ID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[string]struct{}, len(existingRows))
+	for _, row := range existingRows {
+		existing[row.HtmlUrl] = struct{}{}
+	}
+	linked := make([]db.ExternalPullRequest, 0, len(refs))
+	for _, ref := range refs {
+		if _, ok := existing[ref.URL]; ok {
+			continue
+		}
+		row, err := h.Queries.CreateExternalPullRequest(ctx, db.CreateExternalPullRequestParams{
+			WorkspaceID:    issue.WorkspaceID,
+			IssueID:        issue.ID,
+			Provider:       "code",
+			RepositoryPath: ref.RepositoryPath,
+			ReviewNumber:   ref.ReviewNumber,
+			Title:          fmt.Sprintf("%s MR !%d", ref.RepositoryPath, ref.ReviewNumber),
+			HtmlUrl:        ref.URL,
+			CreatedByType:  actorType,
+			CreatedByID:    actorUUID(actorID),
+		})
+		if err != nil {
+			return linked, err
+		}
+		existing[ref.URL] = struct{}{}
+		linked = append(linked, row)
+	}
+	return linked, nil
+}
+
+func (h *Handler) autoLinkCodePullRequestsFromText(ctx context.Context, issue db.Issue, actorType, actorID string, texts ...string) error {
+	linked, err := h.linkCodePullRequestsFromText(ctx, issue, actorType, actorID, texts...)
+	// Publish realtime events for whatever was linked before surfacing a
+	// partial failure — otherwise rows created before the error would sit in
+	// the DB without any notification.
+	for _, row := range linked {
+		h.maybeRequestCodeMRSync(ctx, issue, row)
+		h.publish(protocol.EventPullRequestLinked, uuidToString(issue.WorkspaceID), actorType, actorID, map[string]any{
+			"pull_request":     externalPullRequestToResponse(row),
+			"linked_issue_ids": []string{uuidToString(issue.ID)},
+		})
+	}
+	return err
+}
+
+// codeDiscoveryCooldown bounds how often the expensive comment backfill scan
+// may run for one issue.
+const codeDiscoveryCooldown = 15 * time.Minute
+
+// codeDiscoveryGate throttles the Code-link backfill scan in
+// ListPullRequestsForIssue to at most one run per issue per cooldown. Fresh
+// links normally arrive through the comment/metadata write paths; the scan
+// exists for historical content. It is held by the Handler as a pointer so
+// the shallow Handler copy in beginIssueTableSnapshot never copies the lock.
+type codeDiscoveryGate struct {
+	mu sync.Mutex
+	at map[string]time.Time
+}
+
+func newCodeDiscoveryGate() *codeDiscoveryGate {
+	return &codeDiscoveryGate{at: make(map[string]time.Time)}
+}
+
+func (g *codeDiscoveryGate) allow(issueKey string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if last, ok := g.at[issueKey]; ok && time.Since(last) < codeDiscoveryCooldown {
+		return false
+	}
+	g.at[issueKey] = time.Now()
+	if len(g.at) > 4096 {
+		for k, t := range g.at {
+			if time.Since(t) > codeDiscoveryCooldown {
+				delete(g.at, k)
+			}
+		}
+	}
+	return true
+}
+
+func (h *Handler) shouldRunCodeDiscovery(issue db.Issue) bool {
+	return h.codeDiscovery.allow(uuidToString(issue.ID))
+}
+
+func (h *Handler) codeMRSyncRuntimeID(ctx context.Context, issue db.Issue, row db.ExternalPullRequest) string {
+	candidates := make([]pgtype.UUID, 0, 2)
+	if row.CreatedByType == "agent" && row.CreatedByID.Valid {
+		candidates = append(candidates, row.CreatedByID)
+	}
+	if issue.AssigneeType.Valid && issue.AssigneeType.String == "agent" && issue.AssigneeID.Valid {
+		candidates = append(candidates, issue.AssigneeID)
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		key := uuidToString(candidate)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
+			ID: candidate, WorkspaceID: issue.WorkspaceID,
+		})
+		if err == nil && agent.RuntimeID.Valid && agent.ArchivedAt.Valid == false {
+			return uuidToString(agent.RuntimeID)
+		}
+	}
+
+	// Historical/external links are not always created by an agent and the
+	// issue may no longer be assigned to one. Status refresh only needs a
+	// reachable daemon with the workspace's Aone credentials, so fall back to
+	// any online runtime in the same workspace instead of leaving those links
+	// permanently at "unknown".
+	runtimes, err := h.Queries.ListAgentRuntimes(ctx, issue.WorkspaceID)
+	if err != nil {
+		slog.Warn("code: failed to list fallback runtimes for MR sync", "workspace_id", uuidToString(issue.WorkspaceID), "error", err)
+		return ""
+	}
+	for _, runtime := range runtimes {
+		if runtime.Status == "online" {
+			return uuidToString(runtime.ID)
+		}
+	}
+	return ""
+}
+
+func (h *Handler) maybeRequestCodeMRSync(ctx context.Context, issue db.Issue, row db.ExternalPullRequest) {
+	if h.CodeMRSync == nil || row.Provider != "code" {
+		return
+	}
+	runtimeID := h.codeMRSyncRuntimeID(ctx, issue, row)
+	if runtimeID == "" {
+		return
+	}
+	marked, err := h.Queries.MarkExternalPullRequestSyncRequested(ctx, db.MarkExternalPullRequestSyncRequestedParams{
+		ID: row.ID, WorkspaceID: issue.WorkspaceID,
+	})
+	if err != nil {
+		if !isNotFound(err) {
+			slog.Warn("code: failed to mark MR sync requested", "external_pull_request_id", uuidToString(row.ID), "error", err)
+		}
+		return
+	}
+	h.CodeMRSync.NotifyCodeMRSync(protocol.CodeMRSyncPayload{
+		RuntimeID:             runtimeID,
+		ExternalPullRequestID: uuidToString(marked.ID),
+		RepositoryPath:        marked.RepositoryPath,
+		ReviewNumber:          marked.ReviewNumber,
+	})
+}
+
+func (h *Handler) discoverCodePullRequestsForIssue(ctx context.Context, issue db.Issue) error {
+	texts := []string{issue.Title}
+	if issue.Description.Valid {
+		texts = append(texts, issue.Description.String)
+	}
+	for _, value := range parseIssueMetadata(issue.Metadata) {
+		if text, ok := value.(string); ok {
+			texts = append(texts, text)
+		}
+	}
+	comments, err := h.Queries.ListCommentsForIssue(ctx, db.ListCommentsForIssueParams{
+		IssueID:     issue.ID,
+		WorkspaceID: issue.WorkspaceID,
+		Limit:       2000,
+	})
+	if err != nil {
+		return err
+	}
+	for _, comment := range comments {
+		texts = append(texts, comment.Content)
+	}
+	_, err = h.linkCodePullRequestsFromText(ctx, issue, "system", "", texts...)
+	return err
 }
 
 // broadcastPRSnapshotApplied is the ghsnapshot pipeline's onApplied callback:
@@ -1279,14 +1616,152 @@ func (h *Handler) handlePullRequestEvent(ctx context.Context, body []byte) {
 	// authorized the installation for; we deliberately don't gate on the
 	// workspace.repos registry — that list is "code the agent clones", not a
 	// webhook subscription (MUL-4343).
+	//
+	// Fanning out means an identifier can resolve in more than one workspace at
+	// once (issue prefixes are not globally unique and issue numbers restart at
+	// 1 per workspace, so two bound workspaces can both own a real "ABC-100").
+	// Settle who — if anyone — may act on a closing keyword BEFORE any workspace
+	// links, and treat that verdict as authoritative for the whole delivery, so
+	// the mirror pass cannot re-derive a different answer. See closeIntentPolicy.
+	closePolicy := h.resolveCloseIntentPolicy(ctx, insts, &p)
 	for _, inst := range insts {
-		h.mirrorPullRequestForWorkspace(ctx, inst.WorkspaceID, inst.InstallationID, &p)
+		h.mirrorPullRequestForWorkspace(ctx, inst.WorkspaceID, inst.InstallationID, &p, closePolicy)
 	}
 	// The PR row(s) now carry the new head; ask the API pipeline for the
 	// authoritative CI + mergeability snapshot for that head. The webhook is
 	// only the doorbell — its own mergeable/checks payload is not used for
 	// display anymore (MUL-5265).
 	h.PRRefresh.Enqueue(p.Installation.ID, p.Repository.Owner.Login, p.Repository.Name, p.PullRequest.Number)
+}
+
+// closeIntentPolicy decides which (closing identifier, workspace) pairs this
+// delivery is allowed to act on, and is the single authority for that decision:
+// the per-workspace mirror pass consults it instead of re-deriving the answer
+// from its own reads.
+//
+// It is an allowlist, not a denylist, so it fails closed by construction — an
+// identifier we could not positively attribute to exactly one workspace is
+// simply absent, and absence denies. The zero value therefore permits nothing,
+// which is what every indeterminate read returns.
+type closeIntentPolicy struct {
+	// unrestricted marks the single-binding case: cross-workspace ambiguity is
+	// impossible with one bound workspace, so every closing identifier keeps
+	// its pre-#6804 behavior and the scan does no reads at all.
+	unrestricted bool
+	// owner maps a closing identifier to the one workspace proven to resolve
+	// it. Recording the winner (rather than a bare "allowed") also closes the
+	// window between the scan and the mirror pass: if a second workspace grows
+	// a same-numbered issue in between, it is not the recorded owner, so it
+	// still cannot act.
+	owner map[string]string
+}
+
+// permits reports whether workspaceID may carry close intent for identifier.
+func (c closeIntentPolicy) permits(identifier, workspaceID string) bool {
+	if c.unrestricted {
+		return true
+	}
+	owner, ok := c.owner[identifier]
+	return ok && owner == workspaceID
+}
+
+// resolveCloseIntentPolicy determines, before any workspace links, which
+// closing identifiers on this PR may advance an issue and in which workspace.
+//
+// Issue prefixes are deliberately not globally unique (#2797) and issue numbers
+// restart at 1 in every workspace, so once #5183 fanned PR webhooks out to every
+// bound workspace, "Closes ABC-100" could resolve to a genuine — but different —
+// issue in each of them. Linking in both is recoverable noise; auto-advancing
+// both to done is not, because it silently rewrites the status of an issue in a
+// workspace that has nothing to do with this PR (#6804).
+//
+// An identifier is allowed only when exactly one bound workspace was *proven*
+// to resolve it. Anything else — two resolvers, or a read we could not complete
+// — leaves it out, so no workspace acts on it. That asymmetry is deliberate:
+// misjudging "unique" as "ambiguous" costs an auto-complete a human can perform,
+// while misjudging "ambiguous" as "unique" silently closes someone else's issue.
+//
+// Only closing identifiers are examined, and only when the installation has more
+// than one binding, so a PR without a closing keyword — or the overwhelmingly
+// common single-workspace installation — does no extra work.
+func (h *Handler) resolveCloseIntentPolicy(ctx context.Context, insts []db.GithubInstallation, p *ghPullRequestPayload) closeIntentPolicy {
+	if len(insts) < 2 {
+		return closeIntentPolicy{unrestricted: true}
+	}
+	idents := extractClosingIdentifiers(p.PullRequest.Title, p.PullRequest.Body)
+	if len(idents) == 0 {
+		return closeIntentPolicy{}
+	}
+	prNumber := p.PullRequest.Number
+	repo := p.Repository.Owner.Login + "/" + p.Repository.Name
+
+	// Collect every workspace that resolves each identifier. Any read we cannot
+	// complete abandons the whole event: a workspace we failed to inspect might
+	// be a second resolver, and without ruling that out we cannot call any other
+	// workspace the unique one.
+	resolvers := make(map[string][]string, len(idents))
+	for _, inst := range insts {
+		ws, err := h.Queries.GetWorkspace(ctx, inst.WorkspaceID)
+		if err != nil {
+			slog.Warn("github: cannot load bound workspace, withholding close intent for this delivery",
+				"err", err, "installation_id", p.Installation.ID, "repo", repo, "pr_number", prNumber)
+			return closeIntentPolicy{}
+		}
+		// A workspace with auto-link off never writes a link row, so it is not a
+		// competing claimant and must not suppress one that would legitimately
+		// act. A settings blob we cannot parse is not evidence of either, so it
+		// fails closed rather than defaulting to "enabled".
+		autoLink, err := autoLinkPRsEnabledForWorkspace(ws)
+		if err != nil {
+			slog.Warn("github: cannot read workspace auto-link setting, withholding close intent for this delivery",
+				"err", err, "workspace_id", uuidToString(inst.WorkspaceID),
+				"installation_id", p.Installation.ID, "repo", repo, "pr_number", prNumber)
+			return closeIntentPolicy{}
+		}
+		if !autoLink {
+			continue
+		}
+		prefix := issuePrefixForWorkspace(ws)
+		for _, id := range idents {
+			number, ok := issueNumberForPrefix(id, prefix)
+			if !ok {
+				continue
+			}
+			if _, err := h.Queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{
+				WorkspaceID: inst.WorkspaceID,
+				Number:      number,
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					// Proven miss: this workspace has no such issue.
+					continue
+				}
+				slog.Warn("github: cannot resolve identifier in bound workspace, withholding close intent for this delivery",
+					"err", err, "identifier", id, "workspace_id", uuidToString(inst.WorkspaceID),
+					"installation_id", p.Installation.ID, "repo", repo, "pr_number", prNumber)
+				return closeIntentPolicy{}
+			}
+			resolvers[id] = append(resolvers[id], uuidToString(inst.WorkspaceID))
+		}
+	}
+
+	policy := closeIntentPolicy{owner: make(map[string]string, len(resolvers))}
+	for id, wss := range resolvers {
+		if len(wss) == 1 {
+			policy.owner[id] = wss[0]
+			continue
+		}
+		// The symptom this prevents (an issue advancing to done for no visible
+		// reason) is otherwise untraceable back to GitHub, so leave a breadcrumb
+		// naming the collision an operator has to resolve by changing a prefix.
+		slog.Warn("github: ambiguous closing identifier across bound workspaces, withholding close intent",
+			"identifier", id,
+			"workspaces", len(wss),
+			"installation_id", p.Installation.ID,
+			"repo", repo,
+			"pr_number", prNumber,
+		)
+	}
+	return policy
 }
 
 // ghCIEventPayload captures the shared shape of the check_suite / check_run /
@@ -1386,7 +1861,13 @@ func (h *Handler) triggerPRRefreshFromCIEvent(ctx context.Context, body []byte) 
 // the workspace's github toggles), advances issues on terminal events, and
 // broadcasts the change. Invoked once per workspace bound to the delivering
 // installation.
-func (h *Handler) mirrorPullRequestForWorkspace(ctx context.Context, wsID pgtype.UUID, installationID int64, p *ghPullRequestPayload) {
+//
+// closePolicy is the delivery-wide verdict on which closing identifiers this
+// workspace may act on; identifiers it does not permit still link, but never
+// carry close_intent, so they can never advance an issue to done. This function
+// only ever narrows that verdict — it cannot grant close intent the policy
+// withheld.
+func (h *Handler) mirrorPullRequestForWorkspace(ctx context.Context, wsID pgtype.UUID, installationID int64, p *ghPullRequestPayload, closePolicy closeIntentPolicy) {
 	state := derivePRState(p.PullRequest.State, p.PullRequest.Draft, p.PullRequest.Merged)
 	mergeable, clearMergeable := derivePRMergeableState(p.Action, p.PullRequest.MergeableState, baseRefChanged(p.Changes))
 	pr, err := h.Queries.UpsertGitHubPullRequest(ctx, db.UpsertGitHubPullRequestParams{
@@ -1481,6 +1962,14 @@ func (h *Handler) mirrorPullRequestForWorkspace(ctx context.Context, wsID pgtype
 				continue
 			}
 			_, declared := closingIdents[id]
+			if declared && !closePolicy.permits(id, workspaceID) {
+				// The delivery-wide scan did not prove this workspace is the one
+				// this closing keyword refers to, so it does not act on it.
+				// Falling through with declared=false also clears close_intent
+				// on a row a pre-#6804 delivery had already set, so a re-fired
+				// webhook heals the stored decision.
+				declared = false
+			}
 			closeIntent := declared && !preserveCloseIntent
 			_, qualifies := qualifyingIdents[id]
 			referenceOnly := !qualifies
@@ -1662,51 +2151,76 @@ func extractClosingIdentifiers(parts ...string) []string {
 	return out
 }
 
-// lookupIssueByIdentifier looks up an issue in the given workspace by its
-// "PREFIX-NUMBER" identifier. Returns the row + true if the prefix matches
-// workspaceAutoLinkPRsEnabled reports whether the workspace allows the
+// autoLinkPRsEnabledForWorkspace reports whether the workspace allows the
 // GitHub webhook to create issue ↔ PR link rows. Defaults to true so that
 // workspaces predating RFC MUL-2414 keep the historical "auto-link on"
 // behavior, and short-circuits to false whenever the master GitHub switch
 // is explicitly off — mirroring the precedence used on the client side.
-func (h *Handler) workspaceAutoLinkPRsEnabled(ctx context.Context, workspaceID pgtype.UUID) bool {
-	ws, err := h.Queries.GetWorkspace(ctx, workspaceID)
-	if err != nil || len(ws.Settings) == 0 {
-		return true
+//
+// An unparseable settings blob is surfaced as an error instead of being folded
+// into the permissive default. Callers deciding whether to write a link row
+// keep taking the default, but the close-intent scan has to tell "auto-link is
+// on" apart from "we could not find out" — see closeIntentPolicy.
+func autoLinkPRsEnabledForWorkspace(ws db.Workspace) (bool, error) {
+	if len(ws.Settings) == 0 {
+		return true, nil
 	}
 	var s struct {
 		GitHubEnabled            *bool `json:"github_enabled"`
 		GitHubAutoLinkPRsEnabled *bool `json:"github_auto_link_prs_enabled"`
 	}
 	if err := json.Unmarshal(ws.Settings, &s); err != nil {
-		return true
+		return true, err
 	}
 	if s.GitHubEnabled != nil && !*s.GitHubEnabled {
-		return false
+		return false, nil
 	}
 	if s.GitHubAutoLinkPRsEnabled == nil {
-		return true
+		return true, nil
 	}
-	return *s.GitHubAutoLinkPRsEnabled
+	return *s.GitHubAutoLinkPRsEnabled, nil
 }
 
-// the workspace's configured prefix and the number resolves to a real issue.
-func (h *Handler) lookupIssueByIdentifier(ctx context.Context, workspaceID pgtype.UUID, prefix, identifier string) (db.Issue, bool) {
+func (h *Handler) workspaceAutoLinkPRsEnabled(ctx context.Context, workspaceID pgtype.UUID) bool {
+	ws, err := h.Queries.GetWorkspace(ctx, workspaceID)
+	if err != nil {
+		return true
+	}
+	enabled, _ := autoLinkPRsEnabledForWorkspace(ws)
+	return enabled
+}
+
+// issueNumberForPrefix returns the issue number encoded in a "PREFIX-NUMBER"
+// identifier, and false when the identifier is malformed or carries a prefix
+// that is not the workspace's. Case-insensitive: branch names are
+// conventionally lowercase while issue prefixes are uppercase.
+func issueNumberForPrefix(identifier, prefix string) (int32, bool) {
 	idx := strings.LastIndex(identifier, "-")
 	if idx < 0 {
-		return db.Issue{}, false
+		return 0, false
 	}
 	gotPrefix, numStr := identifier[:idx], identifier[idx+1:]
 	if !strings.EqualFold(gotPrefix, prefix) {
-		return db.Issue{}, false
+		return 0, false
 	}
 	n, err := strconv.Atoi(numStr)
 	if err != nil {
+		return 0, false
+	}
+	return int32(n), true
+}
+
+// lookupIssueByIdentifier looks up an issue in the given workspace by its
+// "PREFIX-NUMBER" identifier. Returns the row + true if the prefix matches
+// the workspace's configured prefix and the number resolves to a real issue.
+func (h *Handler) lookupIssueByIdentifier(ctx context.Context, workspaceID pgtype.UUID, prefix, identifier string) (db.Issue, bool) {
+	number, ok := issueNumberForPrefix(identifier, prefix)
+	if !ok {
 		return db.Issue{}, false
 	}
 	issue, err := h.Queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{
 		WorkspaceID: workspaceID,
-		Number:      int32(n),
+		Number:      number,
 	})
 	if err != nil {
 		return db.Issue{}, false

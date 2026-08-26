@@ -147,6 +147,9 @@ const (
 	// itself: the daemon still pulls the request through the normal heartbeat
 	// claim, so a lost or duplicated hint is harmless.
 	EventDaemonPendingWork = "daemon:pending_work"
+	// EventDaemonCodeMRSync asks the daemon that owns RuntimeID to query one
+	// Alibaba Code MR through the authenticated a1 CLI and report a snapshot.
+	EventDaemonCodeMRSync = "daemon:code_mr_sync"
 	// Generic daemon→server request/response over the WebSocket control
 	// connection (MUL-4257). The daemon sends EventDaemonRPCRequest with a
 	// correlation id + method + body; the server replies EventDaemonRPCResponse
@@ -187,4 +190,13 @@ const (
 	// as Slack's BYO channel installation.
 	EventDingTalkInstallationCreated = "dingtalk_installation:created"
 	EventDingTalkInstallationRevoked = "dingtalk_installation:revoked"
+
+	// WeCom smart-bot installation lifecycle. Same semantics as Lark /
+	// Slack: `created` covers both first install and re-install via
+	// UpsertChannelInstallation (the UNIQUE on (workspace_id, agent_id,
+	// channel_type) means at most one row per agent); `revoked` flips
+	// status without deleting the row. Front-ends invalidate the wecom
+	// installations query on either.
+	EventWecomInstallationCreated = "wecom_installation:created"
+	EventWecomInstallationRevoked = "wecom_installation:revoked"
 )

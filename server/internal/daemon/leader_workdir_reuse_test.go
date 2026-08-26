@@ -94,8 +94,43 @@ func TestShouldReusePriorWorkdirNonLeaderReusesUnchanged(t *testing.T) {
 	task := leaderReuseTestTask("task-non-leader")
 	task.IsLeaderTask = false
 	task.PriorWorkDir = filepath.Join(root, "anything", "workdir")
-	if !shouldReusePriorWorkdir(task, nil, root) {
+	if !shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatal("non-leader task must reuse its prior workdir without any provenance requirement")
+	}
+}
+
+func TestShouldReusePriorWorkdirCodexRejectsLegacyHomePolicy(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	workDir := filepath.Join(root, "ws-leader", "12345678", "workdir")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir workdir: %v", err)
+	}
+	task := leaderReuseTestTask("task-codex-legacy-home")
+	task.IsLeaderTask = false
+	task.PriorWorkDir = workDir
+	if shouldReusePriorWorkdir(task, nil, root, "codex") {
+		t.Fatal("Codex must not resume a workdir created before real HOME pinning")
+	}
+}
+
+func TestShouldReusePriorWorkdirCodexAcceptsRealHomePolicyMarker(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	workDir := filepath.Join(root, "ws-leader", "12345678", "workdir")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir workdir: %v", err)
+	}
+	if err := writeRealUserHomeEnvMarker(workDir); err != nil {
+		t.Fatalf("write real HOME marker: %v", err)
+	}
+	task := leaderReuseTestTask("task-codex-current-home")
+	task.IsLeaderTask = false
+	task.PriorWorkDir = workDir
+	if !shouldReusePriorWorkdir(task, nil, root, "codex") {
+		t.Fatal("Codex must reuse a workdir created under the real HOME policy")
 	}
 }
 
@@ -111,7 +146,7 @@ func TestShouldReusePriorWorkdirSquadLeaderAcceptsManagedProvenance(t *testing.T
 
 	task := leaderReuseTestTask("task-accept")
 	task.PriorWorkDir = workDir
-	if !shouldReusePriorWorkdir(task, nil, root) {
+	if !shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader did not reuse a fully-provenanced managed workdir %q", workDir)
 	}
 }
@@ -127,7 +162,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsNonManagedPathUnderRoot(t *tes
 
 	task := leaderReuseTestTask("task-contained-user-dir")
 	task.PriorWorkDir = userDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader reused non-managed path %q merely because it is under WorkspacesRoot", userDir)
 	}
 }
@@ -147,7 +182,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsManagedShapeWithoutProvenance(
 
 	task := leaderReuseTestTask("task-without-provenance")
 	task.PriorWorkDir = workDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader reused marked workdir %q without managed-env provenance", workDir)
 	}
 }
@@ -165,7 +200,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsMismatchedProvenanceOwner(t *t
 
 	task := leaderReuseTestTask("task-mismatched-provenance")
 	task.PriorWorkDir = workDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader reused workdir %q with provenance owned by another agent", workDir)
 	}
 }
@@ -183,7 +218,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsMismatchedTaskMarker(t *testin
 
 	task := leaderReuseTestTask("task-mismatched-marker")
 	task.PriorWorkDir = workDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader reused workdir %q with a marker for another agent", workDir)
 	}
 }
@@ -202,7 +237,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsRegularFile(t *testing.T) {
 
 	task := leaderReuseTestTask("task-file-workdir")
 	task.PriorWorkDir = workDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader reused regular file %q as a workdir", workDir)
 	}
 }
@@ -218,7 +253,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsEmptyAgentID(t *testing.T) {
 	task := leaderReuseTestTask("task-empty-agent")
 	task.AgentID = ""
 	task.PriorWorkDir = workDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatal("leader with an empty AgentID must not reuse a prior workdir")
 	}
 }
@@ -242,7 +277,7 @@ func TestShouldReusePriorWorkdirSquadLeaderRejectsSymlinkEscape(t *testing.T) {
 
 	task := leaderReuseTestTask("task-symlink-escape")
 	task.PriorWorkDir = workDir
-	if shouldReusePriorWorkdir(task, nil, root) {
+	if shouldReusePriorWorkdir(task, nil, root, "claude") {
 		t.Fatalf("leader reused a workdir symlinked outside WorkspacesRoot (%q -> %q)", workDir, external)
 	}
 }

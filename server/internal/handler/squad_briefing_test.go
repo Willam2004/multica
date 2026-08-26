@@ -104,6 +104,22 @@ func TestSquadOperatingProtocolWarnsAgainstDualTrigger(t *testing.T) {
 	}
 }
 
+// TestSquadOperatingProtocolForbidsDuplicateDelegation locks the rule that a
+// leader must not re-post a delegation a member is still executing: duplicate
+// delegations cost the member a whole turn of deduplication.
+func TestSquadOperatingProtocolForbidsDuplicateDelegation(t *testing.T) {
+	protocol := squadOperatingProtocolFor(true)
+	compact := strings.Join(strings.Fields(protocol), " ")
+	for _, want := range []string{
+		"Do NOT re-delegate work that is already in flight.",
+		"a duplicate delegation costs the member a whole turn of deduplication.",
+	} {
+		if !strings.Contains(compact, want) {
+			t.Errorf("expected squad operating protocol to contain %q\n--- protocol ---\n%s", want, protocol)
+		}
+	}
+}
+
 // seedSquadForBriefing creates a squad with the seeded test agent as
 // leader. Returns the loaded db.Squad and a cleanup-registered ID.
 func seedSquadForBriefing(t *testing.T, leaderID string, name, instructions string) db.Squad {

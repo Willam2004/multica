@@ -240,7 +240,7 @@ func TestPerRunCommentContextStaysOutOfBrief(t *testing.T) {
 	for _, want := range []string{
 		"4 new comment(s) on this issue since your last run",
 		"blindly",
-		"--thread thread-abc --since " + since + " --output json",
+		"--thread thread-abc --since " + since + " --compact --output json",
 		"--tail 30",
 	} {
 		if !strings.Contains(hint, want) {
@@ -258,7 +258,7 @@ func TestColdCommentsHintPointsAtTriggeringThread(t *testing.T) {
 	if strings.Contains(hint, "new comment(s) since your last run") {
 		t.Errorf("no since-delta hint should render on cold start, got:\n%s", hint)
 	}
-	if !strings.Contains(hint, "multica issue comment list "+issueID+" --thread thread-root-1 --tail 30 --output json") {
+	if !strings.Contains(hint, "multica issue comment list "+issueID+" --thread thread-root-1 --tail 30 --compact --output json") {
 		t.Errorf("cold start must point at the triggering thread read, got:\n%s", hint)
 	}
 	if strings.Contains(buildMetaSkillContent("claude", TaskContextForEnv{IssueID: issueID, TriggerCommentID: "trigger-1", TriggerThreadID: "thread-root-1"}), "thread-root-1") {
@@ -277,7 +277,7 @@ func TestResumedCommentsHintSkipsDefaultThreadRead(t *testing.T) {
 		"No other new comments on this issue since your last run",
 		"If your reply depends on thread context",
 		"do not rely only on resumed session memory",
-		"multica issue comment list " + issueID + " --thread thread-root-1 --tail 30 --output json",
+		"multica issue comment list " + issueID + " --thread thread-root-1 --tail 30 --compact --output json",
 	} {
 		if !strings.Contains(hint, want) {
 			t.Errorf("resumed/no-delta hint missing %q\n--- output ---\n%s", want, hint)
@@ -325,6 +325,19 @@ func TestSessionContinuityNoticeLivesOutsideBrief(t *testing.T) {
 	// assumes it remembers work it no longer has.
 	if !strings.Contains(SessionContinuityNoticeIssue, "your own working memory") {
 		t.Errorf("issue variant must state the real loss:\n%s", SessionContinuityNoticeIssue)
+	}
+
+	// The web-chat / Feishu transcript variant points at the read-back command
+	// and must NOT order an announcement — the conversation survives in
+	// chat_message, so "the previous context was lost" would be a false alarm.
+	if !strings.Contains(SessionContinuityNoticeChatTranscript, "multica chat history") {
+		t.Error("transcript variant must point at the read-back command")
+	}
+	if strings.Contains(SessionContinuityNoticeChatTranscript, "tell the user") {
+		t.Errorf("transcript variant must not script an apology:\n%s", SessionContinuityNoticeChatTranscript)
+	}
+	if !strings.Contains(SessionContinuityNoticeChatTranscript, "your own working memory") {
+		t.Errorf("transcript variant must state the real loss:\n%s", SessionContinuityNoticeChatTranscript)
 	}
 
 	lost := TaskContextForEnv{
@@ -923,6 +936,7 @@ func TestInjectRuntimeConfigPreservesUserContent(t *testing.T) {
 		{"openclaw", "AGENTS.md"},
 		{"hermes", "AGENTS.md"},
 		{"pi", "AGENTS.md"},
+		{"omp", "AGENTS.md"},
 		{"cursor", "AGENTS.md"},
 		{"kimi", "AGENTS.md"},
 		{"reasonix", "AGENTS.md"},
@@ -1298,6 +1312,7 @@ func TestCleanupRuntimeConfigByProvider(t *testing.T) {
 		{"openclaw", "AGENTS.md"},
 		{"hermes", "AGENTS.md"},
 		{"pi", "AGENTS.md"},
+		{"omp", "AGENTS.md"},
 		{"cursor", "AGENTS.md"},
 		{"kimi", "AGENTS.md"},
 		{"reasonix", "AGENTS.md"},
@@ -1610,15 +1625,21 @@ func TestMultiThreadReplyInstructionsFanOut(t *testing.T) {
 	// retired in favour of the `## Comment Formatting` pointer above — it
 	// triple-wrote the mechanism already carried by the brief and the
 	// single-thread cookbook (~1KB per multi-thread turn). These strings are
-	// the retired machinery; none may reappear in the fan-out block:
+	// the retired machinery; none may reappear in the fan-out block. The
+	// `--content-file` / inline `--content` anchors and the semantic
+	// `\n`-escape anchor (replacing the phrasing-fragile "Do NOT write
+	// literal") were added on Elon's #6517 review: without them, prose-only
+	// restatements of the flag mechanics could regrow under green tests.
 	for _, banned := range []string{
 		"For EACH thread above",                // old cookbook opener
 		"UTF-8 file with your file-write tool", // restated mechanism
 		"multica issue comment add",            // embedded example commands
+		"--content-file",                       // restated posting flag (#6517 review)
+		"inline `--content`",                   // restated inline ban (#6517 review)
 		"--content-stdin",                      // restated HEREDOC ban
 		"rm ./reply-",                          // unix cleanup example
 		"Remove-Item",                          // windows cleanup example
-		"Do NOT write literal",                 // restated \n-escape rule
+		"`\\n` escape",                         // restated \n-escape rule, any phrasing
 	} {
 		if strings.Contains(out, banned) {
 			t.Errorf("fan-out block re-grew retired cookbook text %q (mechanism lives in ## Comment Formatting — MUL-5825), got:\n%s", banned, out)
@@ -1836,6 +1857,11 @@ func TestBriefByteIdenticalAcrossRunsForEveryKind(t *testing.T) {
 		"chat":         {ChatSessionID: "chat-1", ChatChannelType: ChannelTypeSlack, AgentID: "a-1", AgentName: "Eve"},
 		"quick-create": {QuickCreatePrompt: "make an issue", AgentID: "a-1", AgentName: "Eve"},
 		"autopilot":    {AutopilotRunID: "run-1", AutopilotID: "ap-1", AgentID: "a-1", AgentName: "Eve"},
+		// WeCom is the channel a real deployment flips the file-delivery
+		// verdict on. The Slack row above catches the same leak today, but only
+		// because the brief's copy is channel-agnostic; scope that copy to
+		// WeCom alone and this is the row still holding the line.
+		"chat-wecom": {ChatSessionID: "chat-1", ChatChannelType: ChannelTypeWecom, AgentID: "a-1", AgentName: "Eve"},
 	}
 
 	// Per-run state that changes between turns of one resumed session.
@@ -1864,6 +1890,15 @@ func TestBriefByteIdenticalAcrossRunsForEveryKind(t *testing.T) {
 				Provider: "composio", ServerName: "composio",
 				ToolkitSlug: "notion", ToolkitName: "Notion",
 			}}
+		}},
+		{"channel-delivers-files", func(c *TaskContextForEnv) {
+			// The server's file-delivery verdict arrives on every claim and is
+			// a deployment fact, not a session one: an upgrade that starts
+			// sending the field, or object storage being turned on or off,
+			// flips it under a session already running. Both halves of that
+			// flip must render the same brief, which is why the verdict is
+			// stated by the per-turn chat prompt and never here.
+			c.ChatChannelDeliversFiles = true
 		}},
 	}
 

@@ -10,8 +10,8 @@ import (
 // sessionContinuityNoticeFor picks the notice matching what this surface
 // actually lost. See the constants in execenv for the full reasoning; the
 // question is whether the conversation is still READABLE, not whether it is a
-// chat — an issue's comments and a Slack channel's history both are, a web
-// chat's and a Feishu channel's are not (MUL-5722).
+// chat — an issue's comments, a Slack channel's history, and a web chat's /
+// Feishu's / WeCom's / DingTalk's chat_message transcript all are (MUL-5722).
 func sessionContinuityNoticeFor(task Task) string {
 	if task.ChatSessionID == "" {
 		return execenv.SessionContinuityNoticeIssue
@@ -19,7 +19,13 @@ func sessionContinuityNoticeFor(task Task) string {
 	if task.ChatChannelType == execenv.ChannelTypeSlack {
 		return execenv.SessionContinuityNoticeChannelHistory
 	}
-	// Web chat (no channel type) and every channel Multica cannot read back.
+	// Every other chat session that persists a transcript (web chat, Feishu,
+	// WeCom, DingTalk) reads it back via `multica chat history`; Slack alone
+	// reads the live channel. Only a surface that never stored a transcript
+	// falls through to Unrecoverable — see SurfacePersistsTranscript.
+	if execenv.SurfacePersistsTranscript(task.ChatChannelType) {
+		return execenv.SessionContinuityNoticeChatTranscript
+	}
 	return execenv.SessionContinuityNoticeUnrecoverable
 }
 
@@ -70,6 +76,12 @@ const (
 // Returns "" when none of the blocks apply.
 func perTurnContextBlocks(task Task) string {
 	var b strings.Builder
+	if task.PriorWorkdirState != "" {
+		b.WriteString("## Prior work state (reused workdir, fresh session)\n\n")
+		b.WriteString("This workdir carries over from an earlier run on this issue, but the prior conversation could NOT be resumed — you have no memory of it. The git state below is the workdir as this run found it. Continue from that state instead of re-exploring the project from scratch: do not re-read configs or docs just to re-establish context, and do not re-diagnose drift the snapshot already explains; verify only what you change.\n\n")
+		b.WriteString(task.PriorWorkdirState)
+		b.WriteString("\n")
+	}
 	if task.PriorSessionResumeUnavailable {
 		b.WriteString(sessionContinuityNoticeFor(task))
 	}
@@ -124,7 +136,7 @@ func buildPromptBody(task Task, provider string) string {
 		fmt.Fprintf(&b, "> %s\n\n", task.HandoffNote)
 	}
 	fmt.Fprintf(&b, "Start by running `multica issue get %s --output json` to understand your task, then complete it.\n", task.IssueID)
-	fmt.Fprintf(&b, "For comment history, follow the rule in your runtime workflow file (assignment-triggered tasks treat the read as mandatory). Scan the threads first with `multica issue comment list %s --roots-only --summary --output json`, then expand only what matters with `--thread <thread-id> --tail 30`. For `--since` incremental polling, pagination, and folding, see `multica issue comment list --help`.\n", task.IssueID)
+	fmt.Fprintf(&b, "For comment history, follow the rule in your runtime workflow file (assignment-triggered tasks treat the read as mandatory). Scan the threads first with `multica issue comment list %s --roots-only --summary --compact --output json`, then expand only what matters with `--thread <thread-id> --tail 30`. For `--since` incremental polling, pagination, and folding, see `multica issue comment list --help`.\n", task.IssueID)
 	return b.String()
 }
 
@@ -293,7 +305,7 @@ func buildCommentPrompt(task Task, provider string) string {
 				b.WriteString(":\n")
 				fmt.Fprintf(&b, "  > %s\n", strings.ReplaceAll(strings.TrimSpace(cc.Content), "\n", "\n  > "))
 			}
-			fmt.Fprintf(&b, "\nIf you need the surrounding discussion for any of them, fetch its thread with `multica issue comment list %s --thread <thread-id> --tail 30 --output json` using the thread id shown above.\n\n", task.IssueID)
+			fmt.Fprintf(&b, "\nIf you need the surrounding discussion for any of them, fetch its thread with `multica issue comment list %s --thread <thread-id> --tail 30 --compact --output json` using the thread id shown above.\n\n", task.IssueID)
 		} else if len(task.CoalescedCommentIDs) > 0 {
 			// MUL-5442: this fallback used to send the agent at `--recent 30`.
 			// That flag caps THREADS, not comments, and every returned thread
@@ -324,12 +336,18 @@ func buildCommentPrompt(task Task, provider string) string {
 			fmt.Fprintf(&b, "This run also covers %d earlier comment(s) posted before it started — you must read and address every one of them, not just the one above: %s. They may be in DIFFERENT threads, so do not assume they share the triggering thread.\n\n",
 				len(task.CoalescedCommentIDs), strings.Join(task.CoalescedCommentIDs, ", "))
 			if task.NewCommentsSince != "" {
-				fmt.Fprintf(&b, "Start with `multica issue comment list %s --since %s --output json`. Treat that as a candidate window, not a guarantee — it also carries unrelated comments, and a retried run can carry ids older than the window. Check every id above against the result.\n\n",
+				fmt.Fprintf(&b, "Start with `multica issue comment list %s --since %s --compact --output json`. Treat that as a candidate window, not a guarantee — it also carries unrelated comments, and a retried run can carry ids older than the window. Check every id above against the result.\n\n",
 					task.IssueID, task.NewCommentsSince)
 			}
-			fmt.Fprintf(&b, "Fetch each id you still need directly: `multica issue comment list %s --thread <comment-id> --tail 30 --output json`. `--thread` accepts a reply id, not just a thread root, so you do not need to know which thread the comment lives in. If it is older than those 30 replies, page back with the `Next reply cursor` values (`--before` / `--before-id`) until it appears. Do not finish this turn until every id above is accounted for.\n\n",
+			fmt.Fprintf(&b, "Fetch each id you still need directly: `multica issue comment list %s --thread <comment-id> --tail 30 --compact --output json`. `--thread` accepts a reply id, not just a thread root, so you do not need to know which thread the comment lives in. If it is older than those 30 replies, page back with the `Next reply cursor` values (`--before` / `--before-id`) until it appears. Do not finish this turn until every id above is accounted for.\n\n",
 				task.IssueID)
 		}
+		// Duplicate-dispatch rule: a leader sometimes re-posts a delegation that
+		// is already in flight; the platform then delivers it here as the
+		// trigger (or a coalesced comment) of a run continuing the same work.
+		// Naming the pattern keeps the dedup to one line instead of a
+		// re-planning round-trip.
+		b.WriteString("Duplicate-dispatch rule: if the triggering comment (or a coalesced one) repeats a delegation or instruction that your session memory, the prior work state block, or your own earlier comments show is already being executed, treat it as a duplicate dispatch — continue the existing plan and say so in one line; do not restart, re-plan, or re-explore from scratch.\n\n")
 		if taskIsSquadLeader(task) {
 			fmt.Fprintf(&b, "⚠️ **Squad leader no_action rule:** If you decide no action is needed, call `multica squad activity %s no_action --reason \"...\"` and EXIT. DO NOT post any comment — not even one that says \"no action needed\" or \"exiting silently\". The squad activity call records your decision; a comment is redundant noise.\n\n", task.IssueID)
 		}
@@ -348,7 +366,7 @@ func buildCommentPrompt(task Task, provider string) string {
 	} else if cold := execenv.BuildColdCommentsHint(task.IssueID, task.TriggerCommentID, task.TriggerThreadID); cold != "" {
 		b.WriteString(cold)
 	} else {
-		fmt.Fprintf(&b, "Read the discussion: scan with `multica issue comment list %s --roots-only --summary --output json`, then expand what matters with `--thread <thread-id> --tail 30`.\n\n", task.IssueID)
+		fmt.Fprintf(&b, "Read the discussion: scan with `multica issue comment list %s --roots-only --summary --compact --output json`, then expand what matters with `--thread <thread-id> --tail 30`.\n\n", task.IssueID)
 	}
 	// Reply routing. When this run coalesced comments spanning MORE THAN ONE
 	// root thread, answer each thread in its own thread instead of dumping one
@@ -455,14 +473,20 @@ func buildChatPrompt(task Task) string {
 	// channel conversation. A web-only chat session gets no such block — its
 	// history is the Multica chat_session the agent already resumes.
 	//
-	// The history half is Slack-only, and that is a real server constraint, not a
-	// simplification: `multica chat history` / `multica chat thread` are served by
-	// handlers hardwired to h.SlackHistory (handler/chat_history.go), so on a
-	// Feishu session both commands return "no channel integration". Teaching them
-	// there would send the agent down a path that always fails. A Feishu run works
-	// from the context the inbound enricher already injected, so it gets the
-	// awareness statement without the commands, and ChatInThread — which only ever
-	// picks between those two commands — does not apply to it (MUL-4899).
+	// The history half: `multica chat history` is served by handler/chat_history.go,
+	// which reads the live channel for Slack and falls back to the stored
+	// chat_message transcript for every other surface — so Slack, Feishu, WeCom
+	// and DingTalk can all read the conversation back. Slack additionally has
+	// `multica chat thread` (thread expansion); the transcript surfaces have no
+	// thread reader, so they get the transcript command without the thread
+	// drill-down (MUL-4899).
+	//
+	// WHERE the conversation lives is therefore per-branch, not shared: only the
+	// unconditional "don't go looking in issues/comments" survives up top. Saying
+	// "its history lives in the channel, NOT in Multica" for every channel type
+	// contradicted the very next line on a transcript surface, which tells the
+	// agent Multica stored it and hands it the command to read it back. An agent
+	// given both reasonably believes the read cannot work and skips it.
 	//
 	// The no-narration rule is a THIRD axis and belongs to neither half: it is a
 	// property of delivering to an IM channel at all, so it is emitted for every
@@ -471,9 +495,9 @@ func buildChatPrompt(task Task) string {
 	// silently dropped it for Feishu/Lark (GH #6006).
 	if task.ChatChannelType != "" {
 		platform := channelDisplayName(task.ChatChannelType)
-		fmt.Fprintf(&b, "You are operating inside a %s conversation — not the Multica web app. This conversation and its history live in %s, NOT in Multica; never look in Multica issues or comments for it.\n", platform, platform)
+		fmt.Fprintf(&b, "You are operating inside a %s conversation — not the Multica web app. Never look in Multica issues or comments for this conversation.\n", platform)
 		if task.ChatChannelType == execenv.ChannelTypeSlack {
-			b.WriteString("The message below may be only what triggered you. Read the conversation with:\n")
+			fmt.Fprintf(&b, "This conversation and its history live in %s, NOT in Multica. The message below may be only what triggered you. Read the conversation with:\n", platform)
 			b.WriteString("- `multica chat history --output json` — the channel overview: recent top-level messages, each thread tagged with a `thread_id` and `reply_count`. It does NOT expand thread contents.\n")
 			b.WriteString("- `multica chat thread [<thread_id>] --output json` — read one thread's messages; omit the id to read the thread you are in, or pass a `thread_id` from the overview to read a specific thread.\n")
 			if task.ChatInThread {
@@ -485,8 +509,10 @@ func buildChatPrompt(task Task) string {
 			// into a chat reply reads as noise (the user reported every reply being
 			// prefixed with "我先读取…"). Tell the agent to keep them out of its answer.
 			b.WriteString("Do these reads SILENTLY as an internal step — they are how you gather context, not part of your answer.\n")
+		} else if execenv.SurfacePersistsTranscript(task.ChatChannelType) {
+			fmt.Fprintf(&b, "The conversation happens in %s, and Multica stores a transcript of it. The message below may be only what triggered you — read it back with `multica chat history` when you need earlier context that is not below.\n", platform)
 		} else {
-			fmt.Fprintf(&b, "Work from the context already provided to you below — Multica has no history reader for %s, so there is no command that can fetch more of this conversation. If you genuinely need earlier context that is not here, ask the user for it rather than guessing.\n", platform)
+			fmt.Fprintf(&b, "This conversation and its history live in %s, NOT in Multica, and Multica has no history reader for it. Work from the context already provided to you below — no command can fetch more of this conversation. If you genuinely need earlier context that is not here, ask the user for it rather than guessing.\n", platform)
 		}
 		// Scoped to process, not results — a completion confirmation IS the deliverable.
 		fmt.Fprintf(&b, "Reply to %s with the final outcome only. Do NOT narrate planned or in-progress steps (\"我先读取…\"); completed actions are part of the outcome.\n", platform)
@@ -543,15 +569,29 @@ func buildChatPrompt(task Task) string {
 		b.WriteString("When creating an issue that should preserve one of these attachments, pass `--attachment-id <id>` to `multica issue create` in addition to keeping the attachment markdown inline.\n")
 	}
 	// Outbound attachments: how the agent puts an image/file INTO its reply.
-	// Web/mobile chat only — for IM-channel chats the reply is delivered to
-	// that platform, not the Multica chat UI, so this binding does not apply.
-	// This is the DELIVERY layer of the channel policy and keys off "is there a
-	// channel at all", unlike the history block above which is Slack-only; the
-	// two layers must not be collapsed into one condition (MUL-4899). The brief's
-	// `## Output` section states the same policy for every surface.
-	if task.ChatChannelType == "" {
+	// This is the DELIVERY layer of the channel policy, and it has three
+	// answers, not two (MUL-4899). `attachment upload` binds a file to the
+	// Multica chat reply on every surface; what differs is whether anything
+	// goes back for it. Web/mobile renders it as a card in the browser. A
+	// channel-backed chat gets the upload guidance only where the server said
+	// this deployment performs the last hop, and otherwise the upload reaches
+	// nobody and the agent must say so in words. The answer arrives on the
+	// claim; do not re-derive it from the channel type, do not collapse it back
+	// into "is there a channel at all", and do not collapse it into the HISTORY
+	// layer above, which is Slack-only and asks a different question.
+	//
+	// This is the ONLY place the verdict is stated. The brief's `## Output`
+	// section carries the web/mobile answer, which is fixed, and for a
+	// channel-backed chat points here instead of answering — the verdict flips
+	// under a resumed session, and the brief is the prompt-cache prefix
+	// (MUL-5377). So a channel chat learns how to deliver a file only from the
+	// line below, which means one must be emitted on every turn.
+	switch {
+	case task.ChatChannelType == "":
 		b.WriteString("\nTo include a file or image you produced in your reply, run `multica attachment upload <local-path>`. The file binds to your reply automatically and appears as an attachment card below it even if you paste nothing. The command also returns a `markdown` snippet you may paste on its own line to place the item where you want it (files render as a card, images inline).\n")
-	} else {
+	case execenv.ChannelCarriesFiles(task.ChatChannelType, task.ChatChannelDeliversFiles):
+		fmt.Fprintf(&b, "\nTo include a file or image you produced in your reply, run `multica attachment upload <local-path>`. It binds to your reply and Multica sends it into the %s conversation as a separate message right after your text — there is no way to place it inline, so write your reply to read correctly with the file arriving after it.\n", channelDisplayName(task.ChatChannelType))
+	default:
 		fmt.Fprintf(&b, "\nThis reply is delivered to %s as text. You cannot attach a file to it: `multica attachment upload` binds to a Multica chat reply, which this is not. If you produce a file, describe it in words — never write its local path as a link, and never upload it and then write as though it arrived.\n", channelDisplayName(task.ChatChannelType))
 	}
 	return b.String()
