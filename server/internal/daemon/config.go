@@ -179,6 +179,13 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	taskTempRoot := strings.TrimSpace(os.Getenv("MULTICA_TASK_TEMP_ROOT"))
+	if taskTempRoot != "" {
+		taskTempRoot, err = filepath.Abs(taskTempRoot)
+		if err != nil {
+			return Config{}, fmt.Errorf("resolve task temp root: %w", err)
+		}
+	}
 
 	// Apply backend overrides from the CLI config file (issue #3875).
 	//
@@ -388,13 +395,6 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	workspacesRoot, err := ResolveWorkspacesRoot(profile, overrides.WorkspacesRoot)
 	if err != nil {
 		return Config{}, err
-	}
-	taskTempRoot := strings.TrimSpace(os.Getenv("MULTICA_TASK_TEMP_ROOT"))
-	if taskTempRoot != "" {
-		taskTempRoot, err = filepath.Abs(taskTempRoot)
-		if err != nil {
-			return Config{}, fmt.Errorf("resolve task temp root: %w", err)
-		}
 	}
 
 	// Health port: override > default

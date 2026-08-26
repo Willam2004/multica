@@ -6148,6 +6148,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			return TaskResult{}, fmt.Errorf("record real user home environment policy: %w", err)
 		}
 	}
+	// Pin the daemon user's real HOME and XDG base directories explicitly on
+	// every agent child. Relying only on ambient inheritance is too fragile:
+	// provider wrappers and resumed environments created by older daemons have
+	// historically redirected HOME to <envRoot>/home, which makes host CLI
+	// logins (a1, gh, aws, kubectl, ...) appear missing inside the task. HOME is
+	// already blocked from agent custom_env below, so this is the authoritative
+	// runtime-owner identity boundary rather than a user-overridable setting.
+	if err := pinTaskUserHomeEnv(agentEnv); err != nil {
+		return TaskResult{}, fmt.Errorf("pin task user home: %w", err)
+	}
+	if provider == "codex" && !env.LocalDirectory {
+		if err := writeRealUserHomeEnvMarker(env.WorkDir); err != nil {
+			return TaskResult{}, fmt.Errorf("record real user home environment policy: %w", err)
+		}
+	}
 	if checkoutMode := repoCheckoutModeFor(provider, runtime.GOOS); checkoutMode != "" {
 		agentEnv[repoCheckoutModeEnv] = checkoutMode
 	}
