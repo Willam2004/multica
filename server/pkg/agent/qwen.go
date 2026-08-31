@@ -71,7 +71,12 @@ func buildQwenArgs(opts ExecOptions, logger *slog.Logger) []string {
 	// approval-requiring tools (run_shell_command, edit, write_file, etc.)
 	// unless bypass mode is active. All other adapters use an equivalent
 	// mechanism; this keeps Qwen headless runs consistent (MUL-5134).
-	args = append(args, "--yolo")
+	//
+	// ask_user_question is the one deliberate exception to YOLO in Qwen Code:
+	// it always waits for an interactive answer. This adapter has no stdin/UI
+	// bridge, so leaving the tool enabled parks the process until Multica's
+	// task timeout. User-facing clarification belongs in an issue comment.
+	args = append(args, "--yolo", "--exclude-tools", "ask_user_question")
 	args = append(args, filterCustomArgs(opts.ExtraArgs, qwenBlockedArgs, logger)...)
 	args = append(args, filterCustomArgs(opts.CustomArgs, qwenBlockedArgs, logger)...)
 	return args
@@ -118,7 +123,15 @@ func (b *qwenBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
-	cmd.Env = buildEnv(b.cfg.Env)
+	// The warning is useful in a terminal, but in daemon mode it is appended to
+	// the real failure text and can obscure the actionable error. Multica owns
+	// YOLO mode and explicitly denies the only interactive-only built-in above.
+	qwenEnv := make(map[string]string, len(b.cfg.Env)+1)
+	for key, value := range b.cfg.Env {
+		qwenEnv[key] = value
+	}
+	qwenEnv["QWEN_CODE_SUPPRESS_YOLO_WARNING"] = "1"
+	cmd.Env = buildEnv(qwenEnv)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -378,7 +391,16 @@ func handleQwenUser(raw json.RawMessage, ch chan<- Message) {
 }
 
 func qwenTokenUsage(usage *qwenUsage) TokenUsage {
-	return TokenUsage{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, CacheReadTokens: usage.CacheReadInputTokens}
+	// Qwen Code reports cache reads inside input_tokens, while Multica's
+	// TokenUsage contract keeps uncached input and cache tiers separate. Keep
+	// the buckets disjoint or dashboard totals and fallback pricing count every
+	// cached token twice.
+	cacheRead := nonNegativeTokens(usage.CacheReadInputTokens)
+	return TokenUsage{
+		InputTokens:     nonNegativeTokens(usage.InputTokens - cacheRead),
+		OutputTokens:    nonNegativeTokens(usage.OutputTokens),
+		CacheReadTokens: cacheRead,
+	}
 }
 
 func qwenResultUsage(usage *qwenUsage, model string) map[string]TokenUsage {

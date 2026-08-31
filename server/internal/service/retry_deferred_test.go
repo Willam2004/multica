@@ -349,3 +349,68 @@ func TestFailTaskProviderNetworkBudget(t *testing.T) {
 		})
 	}
 }
+
+// TestFailTaskCommitsWhenRetryAlreadyQueued is the regression for a daemon
+// timeout whose automatic retry races with a newer queued turn for the same
+// issue and agent. The pending-task unique index must coalesce the retry, not
+// abort the transaction and roll the parent back to running forever.
+func TestFailTaskCommitsWhenRetryAlreadyQueued(t *testing.T) {
+	pool := newResolveOriginatorPool(t)
+	ctx := context.Background()
+	q := db.New(pool)
+	_, _, agentID, issueID := seedAttributionFixture(t, pool)
+	svc := &TaskService{Queries: q, TxStarter: pool, Bus: events.New()}
+
+	var runtimeID string
+	if err := pool.QueryRow(ctx, `SELECT runtime_id::text FROM agent WHERE id = $1`, agentID).Scan(&runtimeID); err != nil {
+		t.Fatalf("read agent runtime: %v", err)
+	}
+
+	var parentID, queuedID pgtype.UUID
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (
+			agent_id, runtime_id, issue_id, status, priority, attempt, max_attempts
+		) VALUES ($1, $2, $3, 'running', 0, 1, 2)
+		RETURNING id
+	`, agentID, runtimeID, issueID).Scan(&parentID); err != nil {
+		t.Fatalf("insert running parent: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (
+			agent_id, runtime_id, issue_id, status, priority, attempt, max_attempts
+		) VALUES ($1, $2, $3, 'queued', 0, 1, 2)
+		RETURNING id
+	`, agentID, runtimeID, issueID).Scan(&queuedID); err != nil {
+		t.Fatalf("insert competing queued task: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE parent_task_id = $1 OR id IN ($1, $2)`, parentID, queuedID)
+	})
+
+	got, err := svc.FailTask(ctx, parentID, "qwen timed out after 30m0s", "", "", "", "timeout", false, "", "")
+	if err != nil {
+		t.Fatalf("FailTask must coalesce the retry and commit the failure: %v", err)
+	}
+	if got.Status != "failed" {
+		t.Fatalf("returned status = %q, want failed", got.Status)
+	}
+
+	var parentStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM agent_task_queue WHERE id = $1`, parentID).Scan(&parentStatus); err != nil {
+		t.Fatalf("read parent status: %v", err)
+	}
+	if parentStatus != "failed" {
+		t.Fatalf("persisted parent status = %q, want failed", parentStatus)
+	}
+
+	var pending int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM agent_task_queue
+		WHERE issue_id = $1 AND agent_id = $2 AND status IN ('queued', 'dispatched')
+	`, issueID, agentID).Scan(&pending); err != nil {
+		t.Fatalf("count pending tasks: %v", err)
+	}
+	if pending != 1 {
+		t.Fatalf("pending tasks = %d, want the one pre-existing queued task", pending)
+	}
+}

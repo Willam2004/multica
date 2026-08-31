@@ -1,9 +1,14 @@
 # --- Build stage ---
-FROM golang:1.26-alpine AS builder
+# na620 deployment patch (uncommitted): this host has no direct egress to the
+# default Alpine/Go registries, so APK uses the aliyun mirror and Go modules
+# download through goproxy.cn.
+FROM golang:1.26.6-alpine AS builder
 
-RUN apk add --no-cache git
+RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories && apk add --no-cache git
 
 WORKDIR /src
+
+ENV GOPROXY=https://goproxy.cn,direct
 
 # Cache dependencies
 COPY server/go.mod server/go.sum ./server/
@@ -25,7 +30,7 @@ RUN cd server && CGO_ENABLED=0 go build -ldflags "-s -w" -o bin/backfill_codex_u
 # --- Runtime stage ---
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories && apk add --no-cache ca-certificates tzdata
 
 WORKDIR /app
 

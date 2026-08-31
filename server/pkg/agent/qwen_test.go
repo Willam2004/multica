@@ -71,8 +71,12 @@ func TestBuildQwenArgsYoloAlwaysPresent(t *testing.T) {
 	// --yolo must be injected even when custom_args is empty: Qwen's
 	// non-interactive mode otherwise filters out shell, edit, and write tools.
 	args := buildQwenArgs(ExecOptions{}, slog.Default())
-	if !strings.Contains(strings.Join(args, " "), "--yolo") {
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--yolo") {
 		t.Fatalf("--yolo missing from base args %v", args)
+	}
+	if !strings.Contains(joined, "--exclude-tools ask_user_question") {
+		t.Fatalf("interactive question tool is not denied in base args %v", args)
 	}
 }
 
@@ -152,7 +156,7 @@ func TestQwenBackendStreamsNativeEvents(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 	usage := result.Usage["qwen-test"]
-	if usage.InputTokens != 20 || usage.OutputTokens != 4 || usage.CacheReadTokens != 6 {
+	if usage.InputTokens != 14 || usage.OutputTokens != 4 || usage.CacheReadTokens != 6 {
 		t.Fatalf("unexpected final usage: %+v", usage)
 	}
 	var thinking, toolUse, toolResult, text bool
@@ -334,8 +338,32 @@ func TestQwenCode020FixtureParses(t *testing.T) {
 	if !state.sawResult || state.resultIsError || state.sessionID != "session-redacted" || state.finalResultText != "DONE" {
 		t.Fatalf("unexpected fixture state: %+v", state)
 	}
-	if state.usage["qwen3.8-max-preview"].InputTokens != 46539 {
+	// Qwen reports cache reads inside input_tokens. TokenUsage.InputTokens is
+	// the uncached remainder so the dashboard must not add the same cached
+	// tokens a second time.
+	if state.usage["qwen3.8-max-preview"].InputTokens != 4639 {
 		t.Fatalf("fixture usage = %+v", state.usage)
+	}
+}
+
+func TestQwenTokenUsageDoesNotDoubleCountCachedInput(t *testing.T) {
+	t.Parallel()
+
+	got := qwenTokenUsage(&qwenUsage{
+		InputTokens:          100,
+		OutputTokens:         7,
+		CacheReadInputTokens: 80,
+	})
+	want := TokenUsage{InputTokens: 20, OutputTokens: 7, CacheReadTokens: 80}
+	if got != want {
+		t.Fatalf("usage = %+v, want %+v", got, want)
+	}
+
+	// Defensive clamp for malformed provider data. A cache counter must never
+	// turn the billable uncached bucket negative.
+	got = qwenTokenUsage(&qwenUsage{InputTokens: 10, CacheReadInputTokens: 12})
+	if got.InputTokens != 0 || got.CacheReadTokens != 12 {
+		t.Fatalf("malformed usage was not clamped: %+v", got)
 	}
 }
 
