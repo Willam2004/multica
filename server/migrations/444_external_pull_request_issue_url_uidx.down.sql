@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS external_pull_request_workspace_id_issue_id_provider_html_url_key;

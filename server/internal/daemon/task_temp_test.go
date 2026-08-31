@@ -8,11 +8,19 @@ import (
 
 func TestEnsureTaskTempDirUsesConfiguredRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "multica_tmp")
-	dir, err := ensureTaskTempDir(root, "workspace", "task")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatalf("create configured root: %v", err)
+	}
+	t.Setenv("MULTICA_AGENT_TEMP_BASE", root)
+	t.Setenv("MULTICA_TASK_TEMP_ROOT", "")
+	dir, lock, err := ensureTaskTempDir(t.TempDir(), "workspace", "task")
 	if err != nil {
 		t.Fatalf("ensureTaskTempDir() error = %v", err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(func() {
+		_ = lock.Close()
+		_ = os.RemoveAll(dir)
+	})
 	if filepath.Dir(dir) != root {
 		t.Fatalf("task temp dir parent = %q, want %q", filepath.Dir(dir), root)
 	}
@@ -22,11 +30,16 @@ func TestEnsureTaskTempDirUsesConfiguredRoot(t *testing.T) {
 }
 
 func TestEnsureTaskTempDirFallsBackToSystemTemp(t *testing.T) {
-	dir, err := ensureTaskTempDir("", "workspace", "task")
+	t.Setenv("MULTICA_AGENT_TEMP_BASE", "")
+	t.Setenv("MULTICA_TASK_TEMP_ROOT", "")
+	dir, lock, err := ensureTaskTempDir(t.TempDir(), "workspace", "task")
 	if err != nil {
 		t.Fatalf("ensureTaskTempDir() error = %v", err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(func() {
+		_ = lock.Close()
+		_ = os.RemoveAll(dir)
+	})
 	if filepath.Dir(dir) != socketSafeTempBaseDir() {
 		t.Fatalf("task temp dir parent = %q, want %q", filepath.Dir(dir), socketSafeTempBaseDir())
 	}
